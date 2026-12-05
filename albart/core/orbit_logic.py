@@ -4,7 +4,7 @@ Every function takes time as a parameter (no ``time.monotonic()`` calls).
 Returns new ``OrbitState`` copies — never mutates.
 
 Two phases cycle through anchor tracks:
-  DWELL  — ~30 min near the anchor in 25D UMAP space.
+  DWELL  — ~15 min near the anchor in 25D UMAP space.
   TRANSIT — ~10 steps through 25D UMAP space toward the next anchor.
 """
 
@@ -16,7 +16,7 @@ from albart.core.state import OrbitAnchorState, OrbitPhase, OrbitState
 
 
 # Defaults (previously hard-coded in orbit.py)
-DWELL_DURATION = 30.0 * 60.0    # seconds
+DWELL_DURATION = 15.0 * 60.0    # seconds
 TRANSIT_STEPS_MAX = 10
 TRANSIT_STEPS_PER_UNIT = 3       # steps per unit of 25D distance
 ARRIVAL_THRESHOLD = 0.15         # fraction of initial distance

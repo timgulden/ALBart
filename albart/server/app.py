@@ -645,7 +645,7 @@ def interpret_orbit(req: OrbitRequest) -> dict:
                 "content": (
                     "I have an AI DJ that navigates my music library through "
                     "audio embedding space. It dwells near anchor tracks for "
-                    "~30 minutes (playing genre neighbors), then transits "
+                    "~15 minutes (playing genre neighbors), then transits "
                     "between anchors through bridging tracks. It cycles.\n\n"
                     f'Journey: "{req.description}"\n\n'
                     "Pick 4-8 anchor tracks from my library. Rules:\n"
