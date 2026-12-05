@@ -19,7 +19,6 @@ from albart.core.commands import (
     FindNeighborsCommand,
     LogicResult,
     PlayTrackCommand,
-    ResumePlaybackCommand,
     UpdateOrbitPositionCommand,
 )
 from albart.core.neighbor import build_neighbor_query
@@ -33,6 +32,9 @@ from albart.core.orbit_logic import (
 )
 from albart.core.sampling import get_recent_artists, select_from_candidates
 from albart.core.state import DJState, OrbitPhase, PlaybackSnapshot
+
+# How long Spotify may report no playback session before we restart it.
+IDLE_RECOVERY_SECONDS = 15.0
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +79,7 @@ def on_poll_tick(
     Returns:
         LogicResult with updated state and commands to execute.
     """
+    prev_playback = state.playback
     state = state.model_copy(update={
         "playback": playback,
         "live_emb_available": has_live_emb,
@@ -117,15 +120,41 @@ def on_poll_tick(
         return LogicResult(state=state, commands=commands)
 
     # ── Check: Spotify paused or stopped → try to resume ─────────────
+    # ── Check: playback session vanished → restart it ────────────────
+    # ``current is None`` means Spotify has no playback session at all
+    # (a user pause still reports the track).  This happens when a track
+    # ends with nothing queued or the device drops off.  If it vanished
+    # while playing, start the next track; if it vanished from a pause,
+    # the user stopped on purpose, so stay quiet.
     current = playback.current_track_id
     if current is None:
-        since_last = now - playback.snapshot_time
-        if not playback.is_playing and since_last > 15:
-            return LogicResult(
-                state=state,
-                commands=[ResumePlaybackCommand()],
-            )
+        if state.idle_since is None:
+            state = state.model_copy(update={
+                "idle_since": now,
+                "idle_was_playing": (
+                    prev_playback.is_playing
+                    and prev_playback.current_track_id is not None
+                ),
+            })
+            return LogicResult(state=state, commands=commands)
+        if state.idle_was_playing and now - state.idle_since > IDLE_RECOVERY_SECONDS:
+            # Reset the timer so a failed attempt is retried at this pace.
+            state = state.model_copy(update={"idle_since": now})
+            if state.next_pick is not None:
+                pick = state.next_pick
+                state = state.model_copy(update={
+                    "next_pick": None,
+                    "monitored_track": None,
+                })
+                return LogicResult(
+                    state=state,
+                    commands=[PlayTrackCommand(track_id=pick)] + commands,
+                    log_message="Playback stopped unexpectedly — starting next track",
+                )
+            return _initiate_pick(state, now, commands)
         return LogicResult(state=state, commands=commands)
+    if state.idle_since is not None:
+        state = state.model_copy(update={"idle_since": None, "idle_was_playing": False})
 
     # ── Manual track change detection ────────────────────────────────
     # Also skip if current is already at the end of history (e.g. skip()

@@ -502,6 +502,10 @@ class Engine:
 
                     # Check orbit transit arrival
                     state = self._check_orbit_arrival(state, cmd.track_id, now)
+                elif state.next_pick is None:
+                    # Keep the pick so the retry plays the same track rather
+                    # than picking again (which would consume orbit steps).
+                    state = state.model_copy(update={"next_pick": cmd.track_id})
 
             elif isinstance(cmd, FindNeighborsCommand):
                 state = self._execute_find_neighbors(state, cmd, live_emb, now)

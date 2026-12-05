@@ -10,7 +10,6 @@ from albart.core.commands import (
     ComputeLongHopTargetCommand,
     FindNeighborsCommand,
     PlayTrackCommand,
-    ResumePlaybackCommand,
     UpdateOrbitPositionCommand,
 )
 from albart.core.navigation import (
@@ -80,25 +79,49 @@ class TestOnPollTick:
         result = on_poll_tick(state, state.playback, now=1000.0)
         assert result.commands == []
 
-    def test_resume_when_paused_long(self, playing_state):
-        """Should resume playback if paused for > 15 seconds."""
-        pb = PlaybackSnapshot(
-            is_playing=False,
-            current_track_id=None,
-            snapshot_time=980.0,  # 20s ago
-        )
-        result = on_poll_tick(playing_state, pb, now=1000.0)
-        assert any(isinstance(c, ResumePlaybackCommand) for c in result.commands)
+    def test_vanished_playback_waits_before_recovering(self, playing_state):
+        """Session gone for a moment (track transition) — just note the time."""
+        result = on_poll_tick(playing_state, PlaybackSnapshot(), now=1000.0)
+        assert result.state.idle_since == 1000.0
+        assert result.state.idle_was_playing
+        assert not any(isinstance(c, PlayTrackCommand) for c in result.commands)
 
-    def test_no_resume_when_briefly_paused(self, playing_state):
-        """Brief pause during track transition — don't resume."""
-        pb = PlaybackSnapshot(
-            is_playing=False,
-            current_track_id=None,
-            snapshot_time=995.0,  # only 5s ago
-        )
-        result = on_poll_tick(playing_state, pb, now=1000.0)
-        assert not any(isinstance(c, ResumePlaybackCommand) for c in result.commands)
+        result = on_poll_tick(result.state, PlaybackSnapshot(), now=1005.0)
+        assert not any(isinstance(c, PlayTrackCommand) for c in result.commands)
+
+    def test_vanished_playback_plays_pending_pick(self, playing_state):
+        """Track ended / device dropped mid-play: start the pending pick."""
+        state = playing_state.model_copy(update={"next_pick": "track_2"})
+        state = on_poll_tick(state, PlaybackSnapshot(), now=1000.0).state
+        result = on_poll_tick(state, PlaybackSnapshot(), now=1020.0)
+        assert PlayTrackCommand(track_id="track_2") in result.commands
+        assert result.state.next_pick is None
+        assert result.state.idle_since == 1020.0  # paces the next retry
+
+    def test_vanished_playback_picks_when_nothing_pending(self, playing_state):
+        state = on_poll_tick(playing_state, PlaybackSnapshot(), now=1000.0).state
+        result = on_poll_tick(state, PlaybackSnapshot(), now=1020.0)
+        assert any(isinstance(c, FindNeighborsCommand) for c in result.commands)
+
+    def test_no_recovery_when_vanished_from_pause(self, playing_state):
+        """User paused, then Spotify dropped the session — stay quiet."""
+        paused = playing_state.playback.model_copy(update={"is_playing": False})
+        state = playing_state.model_copy(update={"playback": paused, "next_pick": "track_2"})
+        state = on_poll_tick(state, PlaybackSnapshot(), now=1000.0).state
+        result = on_poll_tick(state, PlaybackSnapshot(), now=5000.0)
+        assert not any(isinstance(c, PlayTrackCommand) for c in result.commands)
+        assert result.state.next_pick == "track_2"
+
+    def test_no_recovery_when_dj_paused(self, playing_state):
+        state = playing_state.model_copy(update={"dj_active": False, "next_pick": "track_2"})
+        state = on_poll_tick(state, PlaybackSnapshot(), now=1000.0).state
+        result = on_poll_tick(state, PlaybackSnapshot(), now=1020.0)
+        assert not any(isinstance(c, PlayTrackCommand) for c in result.commands)
+
+    def test_idle_cleared_when_playback_returns(self, playing_state):
+        state = on_poll_tick(playing_state, PlaybackSnapshot(), now=1000.0).state
+        result = on_poll_tick(state, playing_state.playback, now=1005.0)
+        assert result.state.idle_since is None
 
     def test_manual_change_detected(self, playing_state):
         """When Spotify track changes and we have no pending pick."""

@@ -49,7 +49,10 @@ class SpotifyClient:
     # Track-relinking bookkeeping (see _canonical_id).  The dataclass is
     # frozen, so this is a mutable holder rather than plain attributes.
     _relink: dict = field(
-        default_factory=lambda: {"requested": None, "aliases": {}, "checked": set()},
+        default_factory=lambda: {
+            "requested": None, "aliases": {}, "checked": set(),
+            "device_id": None, "device_name": None,
+        },
         repr=False, compare=False,
     )
 
@@ -73,6 +76,9 @@ class SpotifyClient:
                 volume = -1
                 if pb.get("device"):
                     volume = pb["device"].get("volume_percent", -1)
+                    if pb["device"].get("id"):
+                        self._relink["device_id"] = pb["device"]["id"]
+                        self._relink["device_name"] = pb["device"].get("name")
                 return PlaybackSnapshot(
                     progress_ms=pb.get("progress_ms", 0),
                     duration_ms=pb["item"].get("duration_ms", 0),
@@ -127,21 +133,36 @@ class SpotifyClient:
     def play_track(self, track_id: str) -> bool:
         """Start playing a track on the currently active Spotify device.
 
-        Does NOT attempt to select or transfer devices — the user
-        manages device selection directly from Spotify.
+        The user chooses the device from Spotify.  The one exception: if
+        Spotify reports no active device (the session dropped, e.g. when a
+        track ended on a receiver), retry on the device we last saw playing.
         """
         uri = f"spotify:track:{track_id}"
         try:
-            self.sp.start_playback(uris=[uri])
+            self._with_device_fallback(
+                lambda **kw: self.sp.start_playback(uris=[uri], **kw)
+            )
             self._relink["requested"] = track_id
             return True
         except Exception as e:
             logger.warning("Playback failed for %s: %s", track_id, e)
             return False
 
+    def _with_device_fallback(self, call) -> None:
+        """Run a playback call; on NO_ACTIVE_DEVICE retry on the last device."""
+        try:
+            call()
+        except spotipy.SpotifyException as e:
+            device_id = self._relink["device_id"]
+            if "NO_ACTIVE_DEVICE" not in str(e) or not device_id:
+                raise
+            logger.info("No active Spotify device — retrying on last device: %s",
+                        self._relink["device_name"] or device_id)
+            call(device_id=device_id)
+
     def resume(self) -> bool:
         try:
-            self.sp.start_playback()
+            self._with_device_fallback(lambda **kw: self.sp.start_playback(**kw))
             return True
         except Exception as e:
             logger.warning("Could not resume: %s", e)

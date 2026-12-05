@@ -122,6 +122,9 @@ class DJState(BaseModel, frozen=True):
 
     # ── Timing ───────────────────────────────────────────────────────
     last_hop_time: float = 0.0             # monotonic seconds
+    # Set while Spotify reports no playback session at all (not a pause).
+    idle_since: float | None = None        # when playback vanished / last retry
+    idle_was_playing: bool = False         # it vanished mid-play → recover
 
     # ── Pending-pick state machine ───────────────────────────────────
     next_pick: str | None = None           # picked but not yet played
