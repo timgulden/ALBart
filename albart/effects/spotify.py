@@ -19,6 +19,24 @@ from albart.core.state import PlaybackSnapshot
 logger = logging.getLogger(__name__)
 
 
+def _same_recording(a: dict, b: dict) -> bool:
+    """True if two Spotify track objects are the same recording."""
+    isrc_a = (a.get("external_ids") or {}).get("isrc")
+    isrc_b = (b.get("external_ids") or {}).get("isrc")
+    if isrc_a and isrc_b:
+        return isrc_a == isrc_b
+
+    def first_artist(t: dict) -> str:
+        artists = t.get("artists") or [{}]
+        return (artists[0].get("name") or "").casefold()
+
+    return (
+        (a.get("name") or "").casefold() == (b.get("name") or "").casefold()
+        and first_artist(a) == first_artist(b)
+        and abs(a.get("duration_ms", 0) - b.get("duration_ms", 0)) <= 2000
+    )
+
+
 @dataclass(frozen=True)
 class SpotifyClient:
     """Frozen wrapper around spotipy.Spotify.
@@ -28,6 +46,12 @@ class SpotifyClient:
     everywhere.
     """
     sp: spotipy.Spotify = field(repr=False)
+    # Track-relinking bookkeeping (see _canonical_id).  The dataclass is
+    # frozen, so this is a mutable holder rather than plain attributes.
+    _relink: dict = field(
+        default_factory=lambda: {"requested": None, "aliases": {}, "checked": set()},
+        repr=False, compare=False,
+    )
 
     @staticmethod
     def create(scope: str = "user-read-playback-state,user-modify-playback-state") -> SpotifyClient:
@@ -55,7 +79,7 @@ class SpotifyClient:
                     snapshot_time=time.monotonic(),
                     is_playing=pb.get("is_playing", False),
                     volume=volume,
-                    current_track_id=pb["item"].get("id"),
+                    current_track_id=self._canonical_id(pb["item"]),
                 )
             # Nothing playing
             return PlaybackSnapshot(
@@ -68,6 +92,38 @@ class SpotifyClient:
             import time
             return PlaybackSnapshot(snapshot_time=time.monotonic())
 
+    def _canonical_id(self, item: dict) -> Optional[str]:
+        """Map the track ID Spotify reports back to the ID we asked for.
+
+        Spotify may "relink" a requested track to another release of the
+        same recording and then report that other ID as now playing, with
+        no ``linked_from`` hint.  Left alone, the engine sees a track it
+        never picked: it logs a manual change and ingests a duplicate.
+        When the reported ID differs from the last one we requested, compare
+        the two recordings once (ISRC, else title + artist + duration) and
+        remember the alias.
+        """
+        reported = item.get("id")
+        aliases = self._relink["aliases"]
+        if reported in aliases:
+            return aliases[reported]
+        requested = self._relink["requested"]
+        if not reported or not requested or reported == requested:
+            return reported
+        pair = (reported, requested)
+        if pair in self._relink["checked"]:
+            return reported
+        try:
+            if _same_recording(self.sp.track(reported), self.sp.track(requested)):
+                aliases[reported] = requested
+                logger.info("Spotify relinked %s → %s; treating as the same track",
+                            requested, reported)
+        except Exception as e:
+            logger.warning("Relink check failed for %s: %s", reported, e)
+            return reported  # not cached — retry on the next poll
+        self._relink["checked"].add(pair)
+        return aliases.get(reported, reported)
+
     def play_track(self, track_id: str) -> bool:
         """Start playing a track on the currently active Spotify device.
 
@@ -77,6 +133,7 @@ class SpotifyClient:
         uri = f"spotify:track:{track_id}"
         try:
             self.sp.start_playback(uris=[uri])
+            self._relink["requested"] = track_id
             return True
         except Exception as e:
             logger.warning("Playback failed for %s: %s", track_id, e)

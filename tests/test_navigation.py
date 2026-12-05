@@ -58,6 +58,23 @@ class TestOnPollTick:
         result = on_poll_tick(state, pb, now=0.0)
         assert result.commands == []
 
+    def test_adopts_playing_track_when_no_history(self):
+        """Started with no device; user later presses play in Spotify."""
+        pb = PlaybackSnapshot(
+            is_playing=True, current_track_id="track_9", snapshot_time=50.0,
+        )
+        result = on_poll_tick(DJState(), pb, now=50.0)
+        assert result.state.history == ("track_9",)
+        assert "track_9" in result.state.played
+        assert result.state.last_hop_time == 50.0
+        assert result.commands == [BroadcastToMapCommand(track_id="track_9")]
+
+    def test_no_adopt_when_paused_and_no_history(self):
+        pb = PlaybackSnapshot(is_playing=False, current_track_id="track_9")
+        result = on_poll_tick(DJState(), pb, now=0.0)
+        assert result.state.history == ()
+        assert result.commands == []
+
     def test_noop_when_stop_requested(self, playing_state):
         state = playing_state.model_copy(update={"stop_requested": True})
         result = on_poll_tick(state, state.playback, now=1000.0)

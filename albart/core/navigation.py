@@ -86,6 +86,21 @@ def on_poll_tick(
         return _noop(state)
 
     if not state.history:
+        # Session started with nothing playing (e.g. no active Spotify
+        # device).  Once the user starts playback, adopt that track as the
+        # first entry so navigation, skip, and status all have a position.
+        current = playback.current_track_id
+        if current is not None and playback.is_playing:
+            state = state.model_copy(update={
+                "played": state.played | {current},
+                "history": (current,),
+                "last_hop_time": now,
+            })
+            return LogicResult(
+                state=state,
+                commands=[BroadcastToMapCommand(track_id=current)],
+                log_message=f"Adopted playing track: {current}",
+            )
         return _noop(state)
 
     # ── Handle override ──────────────────────────────────────────────
