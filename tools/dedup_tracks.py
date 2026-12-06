@@ -8,6 +8,12 @@ Usage:
     python3 tools/dedup_tracks.py                 # report only
     python3 tools/dedup_tracks.py --apply          # delete duplicates
     python3 tools/dedup_tracks.py --threshold 0.05 # wider threshold
+
+    # Other releases of one recording (remaster, single, compilation copy;
+    # see albart/core/recording.py).  The extra rows become aliases of the
+    # row that is kept, so Spotify playing them is still recognised.
+    python3 tools/dedup_tracks.py --same-recording           # report only
+    python3 tools/dedup_tracks.py --same-recording --apply   # merge
 """
 
 from __future__ import annotations
@@ -18,7 +24,32 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from albart.core.recording import choose_keeper  # noqa: E402
 from albart.effects.database import DatabaseClient, DatabaseConfig  # noqa: E402
+
+
+def merge_same_recording(db: DatabaseClient, apply: bool) -> None:
+    groups = db.find_same_recording_groups()
+    if not groups:
+        print("No recording is in the library twice.")
+        return
+    merged = extra = 0
+    for rows in groups:
+        keep = choose_keeper([(r[0], r[1]) for r in rows])
+        kept = next(r for r in rows if r[0] == keep)
+        print(f"keep  {kept[2]} — {kept[1]}  [{kept[3]}]  {keep}")
+        for tid, title, _artist, album in rows:
+            if tid == keep:
+                continue
+            extra += 1
+            print(f"  drop  {title}  [{album}]  {tid}")
+            if apply and db.merge_into_alias(tid, keep):
+                merged += 1
+    print(f"\n{len(groups)} recordings, {extra} extra rows")
+    if apply:
+        print(f"Merged {merged} rows into aliases. {db.get_total_tracks()} tracks remain.")
+    else:
+        print("Dry run — no changes made. Use --apply to merge.")
 
 
 def main() -> None:
@@ -27,9 +58,14 @@ def main() -> None:
                         help="L2 distance threshold (default: 0.01)")
     parser.add_argument("--apply", action="store_true",
                         help="Actually delete duplicates (default: report only)")
+    parser.add_argument("--same-recording", action="store_true",
+                        help="Merge other releases of one recording into aliases")
     args = parser.parse_args()
 
     db = DatabaseClient(config=DatabaseConfig())
+    if args.same_recording:
+        merge_same_recording(db, args.apply)
+        return
     total = db.get_total_tracks()
     print(f"Library: {total} tracks with embeddings")
     print(f"Threshold: {args.threshold}")

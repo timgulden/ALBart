@@ -58,3 +58,13 @@ def test_artists_are_compared_as_a_full_set():
 
 def test_title_that_is_only_a_bracket_still_gets_a_key():
     assert key("(Untitled)", "A") == key("(untitled)", "A") != key("", "A")
+
+
+class TestChooseKeeper:
+    def test_plainest_title_is_kept(self):
+        from albart.core.recording import choose_keeper
+        assert choose_keeper([("b", "Karma Police - Remastered"), ("z", "Karma Police")]) == "z"
+
+    def test_tie_goes_to_the_lowest_id(self):
+        from albart.core.recording import choose_keeper
+        assert choose_keeper([("b", "Kid - 2009 Remaster"), ("a", "Kid - 2006 Remaster")]) == "a"

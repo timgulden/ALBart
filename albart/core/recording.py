@@ -84,3 +84,13 @@ def recording_key(title: str, artist: str) -> str:
         base, kept = _plain(title or ""), []
     artists = sorted(a for a in (_plain(a) for a in (artist or "").split(",")) if a)
     return " / ".join([base, *kept]) + " | " + ", ".join(artists)
+
+
+def choose_keeper(rows: list[tuple[str, str]]) -> str:
+    """Of several library rows for one recording, the ID to keep.
+
+    ``rows`` is ``[(track_id, title), ...]``.  The plainest title wins
+    ("Karma Police" over "Karma Police - Remastered"), then the lowest ID,
+    so the choice is the same every time it is made.
+    """
+    return min(rows, key=lambda r: (len(r[1]), r[0]))[0]

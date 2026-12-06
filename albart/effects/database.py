@@ -346,6 +346,42 @@ class DatabaseClient:
                        ON CONFLICT (alias_id) DO UPDATE SET track_id = EXCLUDED.track_id""",
                     (alias_id, track_id))
 
+    def find_same_recording_groups(self) -> List[List[Tuple[str, str, str, str]]]:
+        """Navigable rows that share a recording key, grouped:
+        ``[[(track_id, title, artist, album), ...], ...]``."""
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT recording_key, track_id, title, artist, album FROM tracks
+                       WHERE umap_25d IS NOT NULL AND recording_key IN (
+                           SELECT recording_key FROM tracks
+                           WHERE recording_key IS NOT NULL AND umap_25d IS NOT NULL
+                           GROUP BY recording_key HAVING count(*) > 1)
+                       ORDER BY recording_key, track_id""")
+                groups: dict = {}
+                for key, *row in cur.fetchall():
+                    groups.setdefault(key, []).append(tuple(row))
+                return list(groups.values())
+
+    def merge_into_alias(self, drop_id: str, keep_id: str) -> bool:
+        """Replace the row ``drop_id`` by an alias of ``keep_id``, in one
+        transaction.  Aliases that pointed at the dropped row follow it."""
+        if drop_id == keep_id:
+            return False
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM tracks WHERE track_id = %s", (keep_id,))
+                if cur.fetchone() is None:
+                    return False
+                cur.execute("UPDATE track_aliases SET track_id = %s WHERE track_id = %s",
+                            (keep_id, drop_id))
+                cur.execute(
+                    """INSERT INTO track_aliases (alias_id, track_id) VALUES (%s, %s)
+                       ON CONFLICT (alias_id) DO UPDATE SET track_id = EXCLUDED.track_id""",
+                    (drop_id, keep_id))
+                cur.execute("DELETE FROM tracks WHERE track_id = %s", (drop_id,))
+                return cur.rowcount == 1
+
     def get_alias(self, alias_id: str) -> Optional[str]:
         with self._conn() as conn:
             with conn.cursor() as cur:
