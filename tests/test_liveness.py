@@ -258,11 +258,17 @@ class TestExhaustion:
         )
         result = on_neighbors_found(state, [], {}, "normal", 0.0, rng, query=self._query(state))
         (retry,) = finds(result)
-        assert retry.relax == 2 and not retry.mood_mask_active
+        # First let the mood's own tracks repeat (all but the last couple)…
+        assert retry.relax == 2 and retry.mood_mask_active
+        assert retry.exclude_played == frozenset({"t0", "t1"})
+        # …and only then give up on the mood.
+        result = on_neighbors_found(state, [], {}, "normal", 0.0, rng, query=retry)
+        (retry,) = finds(result)
+        assert retry.relax == 3 and not retry.mood_mask_active
 
     def test_gives_up_for_this_tick_when_nothing_is_left_to_widen(self, rng):
         state = DJState(history=("t0", "t1"), played=frozenset({"t0", "t1"}))
-        query = self._query(state).model_copy(update={"relax": 2})
+        query = self._query(state).model_copy(update={"relax": 3})
         result = on_neighbors_found(state, [], {}, "normal", 0.0, rng, query=query)
         assert result.commands == []
 
@@ -287,3 +293,54 @@ class TestExhaustion:
             base, [("bad", float("nan")), ("t5", 0.2)], {}, "normal", 1000.0, rng,
         )
         assert result.state.next_pick == "t5"
+
+
+class TestReviewFindings:
+    """Core scenarios found by the independent review of the audit fixes."""
+
+    PAUSED = PlaybackSnapshot(
+        progress_ms=100_000, duration_ms=200_000, is_playing=False,
+        current_track_id="t1", snapshot_time=995.0,
+    )
+
+    def _plays_or_picks(self, result):
+        return [c for c in result.commands
+                if isinstance(c, (PlayTrackCommand, FindNeighborsCommand))]
+
+    def test_successful_resume_gets_a_grace_period(self):
+        state = DJState(history=("t0", "t1"), played=frozenset({"t0", "t1"}),
+                        dj_active=False, playback=self.PAUSED, next_pick="t2")
+        state = on_activate(state, now=1000.0, resumed=True)
+        # One empty poll while the device wakes must not replace the track…
+        result = on_poll_tick(state, PlaybackSnapshot(snapshot_time=1002.0), now=1002.0)
+        assert not self._plays_or_picks(result)
+        # …but lasting silence is still recovered.
+        result = on_poll_tick(result.state, PlaybackSnapshot(snapshot_time=1020.0), now=1020.0)
+        assert self._plays_or_picks(result)
+
+    def test_failed_resume_starts_a_track_on_the_next_tick(self):
+        state = DJState(history=("t0", "t1"), played=frozenset({"t0", "t1"}),
+                        dj_active=False, playback=self.PAUSED, next_pick="t2")
+        state = on_activate(state, now=1000.0)
+        result = on_poll_tick(state, PlaybackSnapshot(snapshot_time=1002.0), now=1002.0)
+        assert self._plays_or_picks(result)
+
+    def test_track_the_user_just_started_is_not_taken_for_ended(self):
+        """One poll catches the user's new track still loading at 0:00."""
+        playing = self.PAUSED.model_copy(update={"is_playing": True})
+        state = DJState(history=("t0", "t1"), played=frozenset({"t0", "t1"}),
+                        last_play_time=500.0, playback=playing)
+        loading = PlaybackSnapshot(progress_ms=0, duration_ms=200_000, is_playing=False,
+                                   current_track_id="mine", snapshot_time=1000.0)
+        result = on_poll_tick(state, loading, now=1000.0)
+        assert not self._plays_or_picks(result)
+
+    def test_failed_polls_do_not_play_over_a_user_pause(self):
+        state = DJState(history=("t0", "t1"), played=frozenset({"t0", "t1"}),
+                        playback=self.PAUSED, next_pick="t2")
+        now = 1000.0
+        for _ in range(30):
+            now += 5
+            result = on_poll_tick(state, PlaybackSnapshot(snapshot_time=now, ok=False), now=now)
+            state = result.state
+            assert not self._plays_or_picks(result)

@@ -47,6 +47,9 @@ PLAY_LEAD_MS = 2000
 PICK_WINDOW_MS = 12000
 # When candidates run out, forget the play history except the most recent.
 RECENT_KEEP = 20
+# Last resort before ignoring the mood: only the last few tracks stay excluded,
+# so a mood with a handful of tracks cycles through them instead of being dropped.
+MIN_KEEP = 2
 
 
 # ---------------------------------------------------------------------------
@@ -57,7 +60,8 @@ def _remaining_ms(playback: PlaybackSnapshot, now: float) -> int:
     """Estimate remaining playback time from cached snapshot."""
     if playback.duration_ms <= 0:
         return 0
-    elapsed = now - playback.snapshot_time
+    # A paused track does not advance.
+    elapsed = now - playback.snapshot_time if playback.is_playing else 0.0
     estimated_progress = playback.progress_ms + int(elapsed * 1000)
     return max(0, playback.duration_ms - estimated_progress)
 
@@ -163,9 +167,16 @@ def on_poll_tick(
             })
         if not state.idle_was_playing:
             return LogicResult(state=state, commands=commands)
+        saw_it_playing = (
+            prev_playback.is_playing
+            and prev_playback.current_track_id == current
+        )
         if vanished:
             wait = IDLE_RECOVERY_SECONDS
-        elif now - state.last_play_time < START_SETTLE_SECONDS:
+        elif now - state.last_play_time < START_SETTLE_SECONDS or not saw_it_playing:
+            # Either we just started it, or we never saw it playing (the
+            # user started or restarted something and it is still loading,
+            # or this is a retry): the shape must persist before it counts.
             wait = ENDED_RECOVERY_SECONDS
         else:
             wait = 0.0
@@ -452,7 +463,7 @@ def _on_no_candidates(
     )
     keep_out = recent | anchors
 
-    if query is None or query.relax >= 2:
+    if query is None or query.relax >= 3:
         return LogicResult(
             state=state.model_copy(update={"played": recent}),
             log_message="No candidates found — will retry",
@@ -473,13 +484,27 @@ def _on_no_candidates(
             ),
         )
 
+    if query.relax <= 1 and query.mood_mask_active:
+        # A small mood set: allow everything in it except the last couple
+        # of tracks before giving up on the mood.
+        return LogicResult(
+            state=state.model_copy(update={"played": recent}),
+            commands=[query.model_copy(update={
+                "exclude_played": frozenset(state.history[-MIN_KEEP:]),
+                "relax": 2,
+            })],
+            log_message=(
+                f"Few tracks in the mood — allowing repeats beyond the last {MIN_KEEP}"
+            ),
+        )
+
     if query.mood_mask_active:
         return LogicResult(
             state=state.model_copy(update={"played": recent}),
             commands=[query.model_copy(update={
                 "exclude_played": keep_out,
                 "mood_mask_active": False,
-                "relax": 2,
+                "relax": 3,
             })],
             log_message="No candidates within the mood filter — ignoring mood for this pick",
         )
@@ -494,6 +519,19 @@ def _on_no_candidates(
 # on_track_played — called after PlayTrackCommand succeeds
 # ---------------------------------------------------------------------------
 
+def _fresh_playback(state: DJState, track_id: str, now: float) -> PlaybackSnapshot:
+    """Placeholder snapshot for a track that was just started, so stale
+    progress from the previous track cannot trigger the next pick."""
+    return state.playback.model_copy(update={
+        "progress_ms": 0,
+        "duration_ms": 300_000,   # assume ~5 min until the next poll
+        "snapshot_time": now,
+        "is_playing": True,
+        "current_track_id": track_id,
+        "ok": True,
+    })
+
+
 def on_track_played(
     state: DJState,
     track_id: str,
@@ -503,7 +541,18 @@ def on_track_played(
     # Guard: don't double-add if already the last entry (race between
     # server-thread skip/new_set and engine loop)
     if state.history and state.history[-1] == track_id:
-        return LogicResult(state=state)
+        # Still consume the pick, or it would be started again every time
+        # this track nears its end.
+        return LogicResult(state=state.model_copy(update={
+            "next_pick": None,
+            "monitored_track": None,
+            "pending_hop_type": None,
+            "orbit_picked": False,
+            "playback": _fresh_playback(state, track_id, now),
+            "last_play_time": now,
+            "idle_since": None,
+            "idle_was_playing": False,
+        }))
 
     hop_label = state.pending_hop_type  # "NEW SET", "ORBIT DWELL", "ORBIT TRANSIT", or None
     if hop_label:
@@ -521,15 +570,6 @@ def on_track_played(
         new_orbit = record_played(new_orbit, track_id)
         commands.append(UpdateOrbitPositionCommand(track_id=track_id))
 
-    # Reset playback cache to avoid stale remaining-ms triggering next pick
-    fresh_playback = state.playback.model_copy(update={
-        "progress_ms": 0,
-        "duration_ms": 300_000,   # assume ~5 min until next poll
-        "snapshot_time": now,
-        "is_playing": True,
-        "current_track_id": track_id,
-    })
-
     state = state.model_copy(update={
         "played": state.played | {track_id},
         "history": (*state.history, track_id),
@@ -537,10 +577,14 @@ def on_track_played(
         "orbit_picked": False,
         "set_starts": new_set_starts,
         "orbit": new_orbit,
-        "playback": fresh_playback,
+        "playback": _fresh_playback(state, track_id, now),
         "next_pick": None,
         "monitored_track": None,
         "last_play_time": now,
+        # Whatever was known about an earlier stop no longer applies: if
+        # this track fails to come up, that is a stall, not a user pause.
+        "idle_since": None,
+        "idle_was_playing": False,
     })
 
     return LogicResult(
@@ -596,7 +640,7 @@ def on_override(
 # on_activate — the user handed control (back) to the DJ
 # ---------------------------------------------------------------------------
 
-def on_activate(state: DJState, now: float) -> DJState:
+def on_activate(state: DJState, now: float, resumed: bool = False) -> DJState:
     """Put the DJ in control and make sure music follows.
 
     If nothing is playing at that moment (the device slept during a
@@ -608,8 +652,10 @@ def on_activate(state: DJState, now: float) -> DJState:
         return state
     playback = state.playback
     if playback.current_track_id is None or not playback.is_playing:
+        # If Spotify accepted a resume, give it the normal grace period to
+        # show up in a poll; if not, start a track on the next tick.
         state = state.model_copy(update={
-            "idle_since": now - IDLE_RECOVERY_SECONDS,
+            "idle_since": now if resumed else now - IDLE_RECOVERY_SECONDS,
             "idle_was_playing": True,
         })
     return state

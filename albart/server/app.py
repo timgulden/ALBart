@@ -350,7 +350,7 @@ def resume_session() -> dict:
     resumed = _engine.playback.resume() or was_playing
     # activate() also arms recovery: if nothing is playing (the device
     # slept during the pause), the engine starts a track itself.
-    _engine.activate()
+    _engine.activate(resumed=resumed)
     if not resumed:
         logger.warning("DJ resumed, but Spotify did not resume — the DJ will start a track")
         return {"status": "resumed", "warning": "Spotify did not resume; the DJ will start the next track when a device is available"}

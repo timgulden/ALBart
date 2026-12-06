@@ -153,3 +153,147 @@ class TestServerRequests:
         rig.engine.enqueue_action(lambda s: 1 / 0)
         run(rig, 400)
         assert len(rig.playback.plays) >= 1
+
+
+def run_timed(rig, seconds: float) -> None:
+    """Like ``Engine.run()``: sleep for as long as the engine asks."""
+    end = rig.clock.now + seconds
+    while rig.clock.now < end:
+        rig.clock.advance(rig.engine._seconds_until_next_tick())
+        rig.engine.tick()
+
+
+class TestReviewFindings:
+    """Scenarios found by the independent review of the audit fixes."""
+
+    def test_next_track_starts_just_before_the_current_one_ends(self, rig, caplog):
+        """The designed transition, not stall recovery after the fact."""
+        import logging
+        caplog.set_level(logging.INFO)
+        starts = []
+        real_play = rig.playback.play_track
+
+        def play(tid):
+            starts.append(rig.clock.now - rig.playback.started_at)
+            return real_play(tid)
+
+        rig.playback.play_track = play
+        run_timed(rig, 700)
+        assert len(starts) >= 3
+        # 200 s tracks: each next track starts in the last 2.5 s, never late.
+        assert all(197.5 <= s <= 200.0 for s in starts), starts
+        assert not [r for r in caplog.records if "Playback stopped" in r.getMessage()]
+
+    def test_no_retry_storm_during_an_outage(self, rig):
+        run(rig, 190)
+        assert rig.engine.get_snapshot().next_pick
+        rig.playback.poll_ok = False
+        rig.playback.play_ok = False
+        ticks, end = 0, rig.clock.now + 60
+        while rig.clock.now < end:
+            rig.clock.advance(rig.engine._seconds_until_next_tick())
+            rig.engine.tick()
+            ticks += 1
+        assert ticks <= 15
+
+    def test_database_blip_right_after_a_play_does_not_restart_the_track(self, rig):
+        run(rig, 190)
+        assert rig.engine.get_snapshot().next_pick is not None
+        real, calls = rig.db.get_track, {"n": 0}
+
+        def flaky(tid):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("pool exhausted")
+            return real(tid)
+
+        rig.db.get_track = flaky
+        run(rig, 30)
+        assert len(rig.playback.plays) == 1
+
+    def test_failed_skip_does_not_lose_a_queued_action(self, rig):
+        rig.engine.enqueue_action(lambda s: s.model_copy(update={"hop_multiplier": 99.0}))
+        rig.playback.play_ok = False
+        assert rig.engine.skip() is None
+        rig.playback.play_ok = True
+        run(rig, 10)
+        assert rig.engine.get_snapshot().hop_multiplier == 99.0
+
+    def test_queueing_the_current_track_does_not_loop_it_forever(self, rig):
+        run(rig, 20)
+        rig.engine.enqueue_action(lambda s: s.model_copy(update={"next_pick": "t0"}))
+        run(rig, 1500)
+        assert set(rig.playback.plays) != {"t0"}
+
+    def test_skip_recovers_when_spotify_accepts_the_play_but_nothing_starts(self, rig):
+        """User paused, the session vanished, then Skip: device never comes up."""
+        run(rig, 20)
+        rig.playback.pause()
+        run(rig, 10)
+        rig.playback.drop_session()
+        run(rig, 30)
+        accepted = []
+        rig.playback.play_track = lambda tid: (accepted.append(tid) or True)
+        assert rig.engine.skip() is not None
+        run(rig, 300)
+        assert len(accepted) >= 2
+
+    def test_failed_play_request_leaves_a_paused_dj_paused(self, rig):
+        """Not 'active' with a pick pending and nothing ever playing."""
+        rig.engine.update_param("dj_active", False)
+        rig.playback.pause()
+        run(rig, 10)
+        rig.playback.drop_session()
+        run(rig, 30)
+        rig.playback.play_ok = False
+        assert not rig.engine.play("t20")
+        state = rig.engine.get_snapshot()
+        assert not state.dj_active and state.next_pick is None
+        # The same request works once the device is back, and music continues.
+        rig.playback.play_ok = True
+        assert rig.engine.play("t20")
+        run(rig, 400)
+        assert len(rig.playback.plays) >= 2
+
+    def test_failed_play_of_the_current_track_is_reported(self, rig):
+        rig.engine.update_param("dj_active", False)
+        rig.playback.pause()
+        run(rig, 10)
+        rig.playback.play_ok = False
+        assert not rig.engine.play("t0")
+
+    def test_failed_map_click_leaves_a_paused_dj_paused(self, rig):
+        rig.engine.update_param("dj_active", False)
+        rig.playback.pause()
+        run(rig, 10)
+        rig.playback.drop_session()
+        rig.playback.play_ok = False
+        engine_module.OVERRIDE_PATH.write_text("t15")
+        run(rig, 10)
+        state = rig.engine.get_snapshot()
+        assert not state.dj_active and state.next_pick is None
+
+    def test_pause_arriving_mid_tick_beats_the_automatic_play(self, rig):
+        run(rig, 195)
+        assert rig.engine.get_snapshot().next_pick
+
+        def user_pauses():
+            rig.engine.update_param("dj_active", False)
+            rig.playback.pause()
+            rig.playback.on_poll = None
+
+        rig.clock.advance(3.5)
+        rig.playback.on_poll = user_pauses
+        rig.engine.tick()
+        assert rig.playback.plays == []
+        assert not rig.engine.get_snapshot().dj_active
+
+    def test_small_mood_set_is_cycled_not_abandoned(self, rig):
+        mood = frozenset({"t1", "t2", "t3"})
+        rig.engine._mood_mask = mood
+        rig.engine.update_param("mood", MoodState(descriptors=("x",)))
+        run(rig, 3000)
+        plays = rig.playback.plays
+        assert len(plays) >= 10
+        assert all(p in mood for p in plays[1:]), plays
+        assert no_immediate_repeats(plays)

@@ -103,6 +103,7 @@ class Engine:
         # Serializes whole read → compute → publish sequences (a tick, a
         # skip, a new set) so none of them overwrites another's result.
         self._tick_mutex = threading.RLock()
+        self._play_failed = False   # set by _execute_commands when Spotify refuses a play
         self._stop_event = threading.Event()
         self._rng = np.random.default_rng()
 
@@ -157,16 +158,16 @@ class Engine:
         with self._action_lock:
             self._action_queue.append(action)
 
-    def activate(self) -> None:
+    def activate(self, resumed: bool = False) -> None:
         """Hand control to the DJ and make sure music follows.
 
         Unlike ``update_param("dj_active", True)``, this arms stall recovery
         when nothing is playing, so the DJ cannot end up active but silent.
         """
         now = time.monotonic()
-        self.enqueue_action(lambda s: on_activate(s, now))
+        self.enqueue_action(lambda s: on_activate(s, now, resumed))
         with self._lock:
-            self._state = on_activate(self._state, now)
+            self._state = on_activate(self._state, now, resumed)
 
     def play(self, track_id: str) -> bool:
         """Play a specific track now.  Called from server thread.
@@ -178,14 +179,20 @@ class Engine:
         from albart.core.navigation import on_override
         with self._tick_mutex:
             try:
-                state = self._read_for_update()
+                before = self._read_for_update()
+                self._publish(before)
                 now = time.monotonic()
-                result = on_override(state, track_id, now)
+                result = on_override(before, track_id, now)
                 if result.log_message:
                     logger.info(result.log_message)
+                self._play_failed = False
                 state = self._execute_commands(result.state, result.commands, None, now)
+                if self._play_failed:
+                    # Nothing changed: a paused DJ stays visibly paused
+                    # rather than active with nothing playing.
+                    return False
                 self._publish(state)
-                return bool(state.history) and state.history[-1] == track_id
+                return True
             except Exception:
                 logger.exception("Play failed for %s", track_id)
                 return False
@@ -221,6 +228,9 @@ class Engine:
 
     def _skip(self) -> Optional[str]:
         state = self._read_for_update()
+        # Queued actions are consumed by the read; publish them now so a
+        # failure below cannot lose them.
+        self._publish(state)
         if not state.history:
             return None
 
@@ -297,20 +307,13 @@ class Engine:
         if not success:
             return None
 
-        result2 = on_track_played(result.state, next_tid, now)
-        state = result2.state
-        state = self._execute_commands(state, result2.commands, None, now)
-        state = self._check_orbit_arrival(state, next_tid, now)
-
+        state, _ = self._record_play(result.state, next_tid, now, None, "SKIP → ")
         self._publish(state)
-
-        track = self._db.get_track(next_tid)
-        name = f"{track.title} — {track.artist}" if track else next_tid
-        logger.info("▶  SKIP → %s  [played: %d / %d]", name, len(state.played), state.total_tracks)
         return next_tid
 
     def _new_set(self) -> Optional[str]:
         state = self._read_for_update()
+        self._publish(state)
         if not state.history:
             return None
 
@@ -384,16 +387,8 @@ class Engine:
         if not success:
             return None
 
-        result2 = on_track_played(result.state, next_tid, now)
-        state = result2.state
-        state = self._execute_commands(state, result2.commands, None, now)
-        state = self._check_orbit_arrival(state, next_tid, now)
-
+        state, _ = self._record_play(result.state, next_tid, now, None, "NEW SET → ")
         self._publish(state)
-
-        track = self._db.get_track(next_tid)
-        name = f"{track.title} — {track.artist}" if track else next_tid
-        logger.info("▶  NEW SET → %s  [played: %d / %d]", name, len(state.played), state.total_tracks)
         return next_tid
 
     @property
@@ -452,6 +447,10 @@ class Engine:
         if state.next_pick is None or not pb.is_playing or pb.duration_ms <= 0:
             return POLL_INTERVAL_SECONDS
         elapsed_ms = (time.monotonic() - pb.snapshot_time) * 1000.0
+        if elapsed_ms > (POLL_INTERVAL_SECONDS + 1) * 1000.0:
+            # The snapshot is old, so polls are failing: keep the normal
+            # pace rather than retrying twice a second through an outage.
+            return POLL_INTERVAL_SECONDS
         remaining_ms = pb.duration_ms - pb.progress_ms - elapsed_ms
         # Wake when a little less than PLAY_LEAD_MS remains.
         until_lead = (remaining_ms - (PLAY_LEAD_MS - 500)) / 1000.0
@@ -492,8 +491,16 @@ class Engine:
                     logger.info(result.log_message)
 
                 # Execute commands
+                before = state
+                self._play_failed = False
                 state = result.state
                 state = self._execute_commands(state, result.commands, live_emb, now)
+                if override is not None and self._play_failed:
+                    # A map click that Spotify refused changes nothing: a
+                    # paused DJ stays visibly paused instead of becoming
+                    # active with nothing playing.
+                    logger.warning("Map click on %s could not be played — ignored", override)
+                    state = before
 
                 # Patch transit initial distance if pure logic started transit
                 # with a placeholder (it can't call the database)
@@ -593,6 +600,38 @@ class Engine:
 
     # ── Command execution ────────────────────────────────────────────
 
+    def _record_play(
+        self,
+        state: DJState,
+        track_id: str,
+        now: float,
+        live_emb: Optional[np.ndarray],
+        prefix: str = "",
+    ) -> tuple[DJState, Optional[str]]:
+        """Book-keeping after Spotify accepted a play: the one path shared
+        by the poll loop, skip and new set.
+
+        The track is playing whatever happens next, so nothing after
+        ``on_track_played`` may lose that fact: follow-up work (logging,
+        map broadcast, orbit arrival) is guarded.  Otherwise the caller
+        would publish the pre-play state and start the same track again.
+        """
+        result = on_track_played(state, track_id, now)
+        state = result.state
+        try:
+            title, artist = self._get_track_display(track_id)
+            name = f"{title} — {artist}" if title else track_id
+            suffix = f" ═══ {result.log_message}" if result.log_message else ""
+            logger.info(
+                "▶  %s%s  [played: %d / %d]%s",
+                prefix, name, len(state.played), state.total_tracks, suffix,
+            )
+            state = self._execute_commands(state, result.commands, live_emb, now)
+            state = self._check_orbit_arrival(state, track_id, now)
+        except Exception:
+            logger.exception("Follow-up after starting %s failed — the track is playing", track_id)
+        return state, result.log_message
+
     def _execute_commands(
         self,
         state: DJState,
@@ -603,34 +642,21 @@ class Engine:
         """Execute commands and feed results back into logic."""
         for cmd in commands:
             if isinstance(cmd, PlayTrackCommand):
-                success = self._playback.play_track(cmd.track_id)
-                if success:
-                    result = on_track_played(state, cmd.track_id, now)
-                    state = result.state
-
-                    # Log
-                    title, artist = self._get_track_display(cmd.track_id)
-                    name = f"{title} — {artist}" if title else cmd.track_id
-                    if result.log_message:
-                        logger.info(
-                            "▶  %s  [played: %d / %d] ═══ %s",
-                            name, len(state.played), state.total_tracks, result.log_message,
-                        )
-                    else:
-                        logger.info(
-                            "▶  %s  [played: %d / %d]",
-                            name, len(state.played), state.total_tracks,
-                        )
-
-                    # Execute sub-commands (broadcast etc.)
-                    state = self._execute_commands(state, result.commands, live_emb, now)
-
-                    # Check orbit transit arrival
-                    state = self._check_orbit_arrival(state, cmd.track_id, now)
-                elif state.next_pick is None:
-                    # Keep the pick so the retry plays the same track rather
-                    # than picking again (which would consume orbit steps).
-                    state = state.model_copy(update={"next_pick": cmd.track_id})
+                # A pause or stop may have arrived while this tick was
+                # polling or searching; it wins over an automatic play.
+                state = self._apply_queued(state)
+                if state.stop_requested or not state.dj_active:
+                    logger.info("Play of %s dropped — the DJ was paused or stopped meanwhile", cmd.track_id)
+                    continue
+                if self._playback.play_track(cmd.track_id):
+                    state, _ = self._record_play(state, cmd.track_id, now, live_emb)
+                else:
+                    self._play_failed = True
+                    if state.next_pick is None:
+                        # Keep the pick so the retry plays the same track
+                        # rather than picking again (which would consume
+                        # orbit steps).
+                        state = state.model_copy(update={"next_pick": cmd.track_id})
 
             elif isinstance(cmd, FindNeighborsCommand):
                 state = self._execute_find_neighbors(state, cmd, live_emb, now)
