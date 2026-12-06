@@ -24,4 +24,3 @@ ui/dist/
 
 # Secrets / env
 .env
-.cache-pipeline
