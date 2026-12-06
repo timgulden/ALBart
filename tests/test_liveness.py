@@ -344,3 +344,70 @@ class TestReviewFindings:
             result = on_poll_tick(state, PlaybackSnapshot(snapshot_time=now, ok=False), now=now)
             state = result.state
             assert not self._plays_or_picks(result)
+
+
+class TestUserTakesOver:
+    def _playing(self, tid, now, progress=60_000):
+        return PlaybackSnapshot(progress_ms=progress, duration_ms=200_000, is_playing=True,
+                                current_track_id=tid, snapshot_time=now)
+
+    def _state(self, **kw):
+        base = dict(history=("t0", "t1"), played=frozenset({"t0", "t1"}),
+                    playback=self._playing("t1", 995.0), last_play_time=900.0)
+        base.update(kw)
+        return DJState(**base)
+
+    def test_manual_change_wins_over_a_pending_pick(self):
+        state = self._state(next_pick="t2", monitored_track="t1", monitor_start=950.0)
+        result = on_poll_tick(state, self._playing("mine", 1000.0, progress=2_000), now=1000.0)
+        assert not [c for c in result.commands if isinstance(c, PlayTrackCommand)]
+        assert result.state.history[-1] == "mine" and result.state.next_pick is None
+
+    def test_dropped_orbit_pick_gives_its_step_back(self):
+        before = OrbitState(anchors=(
+            OrbitAnchorState(description="A", track_id="a1"),
+            OrbitAnchorState(description="B", track_id="a2"),
+        ), transit_remaining=5, transit_total=8)
+        after = before.model_copy(update={"transit_remaining": 4})
+        state = self._state(next_pick="t2", monitored_track="t1", orbit=after,
+                            orbit_before_pick=before, orbit_picked=True)
+        result = on_poll_tick(state, self._playing("mine", 1000.0), now=1000.0)
+        assert result.state.orbit.transit_remaining == 5
+
+    def test_going_back_to_the_previous_track_is_followed(self):
+        result = on_poll_tick(self._state(), self._playing("t0", 1000.0), now=1000.0)
+        assert result.state.history == ("t0", "t1", "t0")
+
+    def test_stale_poll_right_after_our_play_is_not_a_manual_change(self):
+        state = self._state(last_play_time=998.0, orbit=OrbitState(anchors=(
+            OrbitAnchorState(description="A", track_id="a1"),
+            OrbitAnchorState(description="B", track_id="a2"),
+        )))
+        result = on_poll_tick(state, self._playing("t0", 1000.0, progress=199_000), now=1000.0)
+        assert result.state.history == ("t0", "t1")
+        assert not finds(result)            # and no pick that would monitor the wrong track
+
+    def test_spotify_control_still_follows_what_the_user_plays(self):
+        state = self._state(dj_active=False)
+        result = on_poll_tick(state, self._playing("mine", 1000.0), now=1000.0)
+        assert result.state.history[-1] == "mine"
+        assert not [c for c in result.commands
+                    if isinstance(c, (PlayTrackCommand, FindNeighborsCommand))]
+
+    def test_podcast_is_left_alone_then_music_resumes(self):
+        """Spotify reports 'playing' with no track for episodes, ads, local files."""
+        state = self._state(next_pick="t2", monitored_track="t1")
+        now = 1000.0
+        for _ in range(60):                 # five minutes of podcast
+            now += 5
+            result = on_poll_tick(
+                state, PlaybackSnapshot(is_playing=True, snapshot_time=now), now=now)
+            state = result.state
+            assert not [c for c in result.commands if isinstance(c, PlayTrackCommand)]
+        played = []
+        for _ in range(6):                  # it ends: the session goes away
+            now += 5
+            result = on_poll_tick(state, PlaybackSnapshot(snapshot_time=now), now=now)
+            state = result.state
+            played += [c for c in result.commands if isinstance(c, PlayTrackCommand)]
+        assert [c.track_id for c in played] == ["t2"]

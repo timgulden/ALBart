@@ -139,6 +139,19 @@ def on_poll_tick(
     if not state.dj_active:
         if state.idle_since is not None:
             state = state.model_copy(update={"idle_since": None, "idle_was_playing": False})
+        # Still follow what the user plays, so the map, the history and
+        # the next skip start from the real position.
+        followed = _follow_manual_change(state, playback, now)
+        if followed is not None:
+            return followed
+        return LogicResult(state=state, commands=commands)
+
+    # ── Something we cannot identify is playing (podcast, ad, local file)
+    # Leave it alone; when it ends, the session stops and recovery below
+    # carries on with music.
+    if playback.current_track_id is None and playback.is_playing:
+        if state.idle_since is not None:
+            state = state.model_copy(update={"idle_since": None, "idle_was_playing": False})
         return LogicResult(state=state, commands=commands)
 
     # ── Check: playback has stalled → restart it ─────────────────────
@@ -160,10 +173,7 @@ def on_poll_tick(
         if state.idle_since is None:
             state = state.model_copy(update={
                 "idle_since": now,
-                "idle_was_playing": ended or (
-                    prev_playback.is_playing
-                    and prev_playback.current_track_id is not None
-                ),
+                "idle_was_playing": ended or prev_playback.is_playing,
             })
         if not state.idle_was_playing:
             return LogicResult(state=state, commands=commands)
@@ -200,22 +210,13 @@ def on_poll_tick(
         state = state.model_copy(update={"idle_since": None, "idle_was_playing": False})
 
     # ── Manual track change detection ────────────────────────────────
-    # Also skip if current is already at the end of history (e.g. skip()
-    # already added it from the server thread before the poll ran)
-    if current != last_tid and state.next_pick is None and current not in state.history[-2:]:
-        # User changed the track in Spotify — follow along.
-        # Allow re-playing tracks already in history (e.g. user switches
-        # back to a just-ingested track).
-        state = state.model_copy(update={
-            "played": state.played | {current},
-            "history": (*state.history, current),
-            "last_hop_time": now,
-        })
-        return LogicResult(
-            state=state,
-            commands=[BroadcastToMapCommand(track_id=current)],
-            log_message=f"Manual change: {current}",
-        )
+    followed = _follow_manual_change(state, playback, now)
+    if followed is not None:
+        return followed
+    if current != last_tid:
+        # A poll from just before our own play: wait for Spotify to catch up
+        # (picking now would monitor the wrong track and cut the new one).
+        return LogicResult(state=state, commands=commands)
 
     # ── Pending pick: play when song ends ────────────────────────────
     remaining = _remaining_ms(playback, now)
@@ -228,6 +229,7 @@ def on_poll_tick(
         elapsed_monitoring = now - state.monitor_start
         track_restarted = (
             current == state.monitored_track
+            and playback.is_playing
             and elapsed_monitoring > 10
             and playback.progress_ms < 3000
         )
@@ -254,6 +256,39 @@ def on_poll_tick(
 
     # ── Pick next track ──────────────────────────────────────────────
     return _initiate_pick(state, now, commands)
+
+
+def _follow_manual_change(
+    state: DJState,
+    playback: PlaybackSnapshot,
+    now: float,
+) -> LogicResult | None:
+    """The user put on a different track in Spotify: follow it.
+
+    The user's choice wins over a pending pick, which is dropped (giving
+    back any orbit step it claimed); the DJ carries on from the new track.
+    Returns None when there is no manual change to follow.
+    """
+    current = playback.current_track_id
+    if current is None or not state.history or current == state.history[-1]:
+        return None
+    just_played = now - state.last_play_time < START_SETTLE_SECONDS
+    if just_played and current in state.history[-2:-1]:
+        return None     # stale poll: Spotify still reports the track before ours
+    had_pick = state.next_pick is not None
+    state = on_pick_failed(state) if had_pick else state
+    state = state.model_copy(update={
+        "next_pick": None,
+        "monitored_track": None,
+        "played": state.played | {current},
+        "history": (*state.history, current),
+        "last_hop_time": now,
+    })
+    return LogicResult(
+        state=state,
+        commands=[BroadcastToMapCommand(track_id=current)],
+        log_message=f"Manual change: {current}" + (" (pending pick dropped)" if had_pick else ""),
+    )
 
 
 def _initiate_pick(
