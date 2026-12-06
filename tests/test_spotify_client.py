@@ -158,3 +158,44 @@ class TestLibraryAlias:
         assert client.poll_playback().current_track_id == "Y"
         client.add_alias("Y", "X")
         assert client.poll_playback().current_track_id == "X"
+
+
+class Limited(FakeSp):
+    """Spotify is rate-limiting /tracks: every lookup fails."""
+
+    def track(self, track_id):
+        self.track_calls += 1
+        raise ConnectionError("429")
+
+
+class TestNoPerTrackLookups:
+    def test_relink_is_recognised_from_titles_without_any_lookup(self):
+        sp = Limited(_playback(_item("Y", name="New Slang - 2021 Remaster", artist="The Shins")))
+        client = SpotifyClient(sp=sp)
+        client.set_library_lookup(lambda tid: ("New Slang", "The Shins") if tid == "X" else None)
+        client.play_track("X")
+        assert client.poll_playback().current_track_id == "X"
+        assert sp.track_calls == 0
+
+    def test_failed_relink_check_is_not_repeated_every_poll(self):
+        sp = Limited(_playback(_item("Z", name="Something Else")))
+        client = SpotifyClient(sp=sp)
+        client.set_library_lookup(lambda tid: ("New Slang", "The Shins"))
+        client.play_track("X")
+        for _ in range(20):
+            assert client.poll_playback().current_track_id == "Z"
+        assert sp.track_calls == 1
+
+    def test_title_of_a_playing_track_needs_no_lookup(self):
+        sp = Limited(_playback(_item("Y", name="Song", artist="Artist")))
+        client = SpotifyClient(sp=sp)
+        client.poll_playback()
+        assert client.get_track_metadata("Y") == ("Song", "Artist")
+        assert sp.track_calls == 0
+
+    def test_failed_metadata_lookup_is_not_repeated(self):
+        sp = Limited()
+        client = SpotifyClient(sp=sp)
+        for _ in range(10):
+            assert client.get_track_metadata("Q") is None
+        assert sp.track_calls == 1

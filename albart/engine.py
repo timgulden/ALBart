@@ -116,6 +116,10 @@ class Engine:
             total_tracks=db.get_total_tracks(),
         )
         self._lock = threading.Lock()
+        # The playback client can recognise a relinked track from titles
+        # alone when it can ask the library what a track is called.
+        if hasattr(playback, "set_library_lookup"):
+            playback.set_library_lookup(self._library_title_artist)
         # One tick at a time.  The poll loop is the only caller once it is
         # running; before that (seeding, tests) the caller takes its place.
         self._tick_mutex = threading.RLock()
@@ -1146,6 +1150,10 @@ class Engine:
             if self._db.get_embedding_512(tid) is not None:
                 return tid
         return None
+
+    def _library_title_artist(self, track_id: str) -> Optional[tuple[str, str]]:
+        track = self._db.get_track(track_id)
+        return (track.title, track.artist) if track else None
 
     def _get_track_display(self, track_id: str) -> tuple[str | None, str | None]:
         """Get display title/artist for a track, from cache/DB/Spotify API."""

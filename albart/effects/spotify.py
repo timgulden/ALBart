@@ -14,6 +14,7 @@ from typing import List, Optional
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 
+from albart.core.recording import recording_key
 from albart.core.state import PlaybackSnapshot
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,10 @@ def _same_recording(a: dict, b: dict) -> bool:
     )
 
 
+# After a failed per-track lookup, wait this long before trying again.
+LOOKUP_RETRY_SECONDS = 600
+
+
 @dataclass(frozen=True)
 class SpotifyClient:
     """Frozen wrapper around spotipy.Spotify.
@@ -56,6 +61,11 @@ class SpotifyClient:
         default_factory=lambda: {
             "requested": None, "aliases": {}, "checked": set(),
             "device_id": None, "device_name": None,
+            # (title, artist) of tracks seen in polls, so nothing has to be
+            # looked up one by one — Spotify rate-limits /tracks quickly.
+            "meta": {},
+            "lookup": None,          # track_id -> (title, artist) from the library
+            "retry_at": {},          # failed lookups: not before this time
         },
         repr=False, compare=False,
     )
@@ -89,6 +99,7 @@ class SpotifyClient:
                 self._relink["device_id"] = device["id"]
                 self._relink["device_name"] = device.get("name")
             if pb and pb.get("item"):
+                self._remember(pb["item"])
                 return PlaybackSnapshot(
                     progress_ms=pb.get("progress_ms") or 0,
                     duration_ms=pb["item"].get("duration_ms") or 0,
@@ -131,16 +142,55 @@ class SpotifyClient:
         pair = (reported, requested)
         if pair in self._relink["checked"]:
             return reported
+
+        # First by title and artist, which needs no API call: the poll
+        # gave us the reported track, the library knows the requested one.
+        here, asked = self._describe(reported), self._describe(requested)
+        if here and asked and recording_key(*here) == recording_key(*asked):
+            aliases[reported] = requested
+            self._relink["checked"].add(pair)
+            logger.info("Spotify relinked %s → %s; treating as the same track",
+                        requested, reported)
+            return requested
+
+        # Otherwise compare the recordings themselves (ISRC).  A failure is
+        # not retried on every poll: when Spotify is rate-limiting, that
+        # would be a request every five seconds for hours.
+        import time
+        if time.monotonic() < self._relink["retry_at"].get(pair, 0.0):
+            return reported
         try:
             if _same_recording(self.sp.track(reported), self.sp.track(requested)):
                 aliases[reported] = requested
                 logger.info("Spotify relinked %s → %s; treating as the same track",
                             requested, reported)
         except Exception as e:
-            logger.warning("Relink check failed for %s: %s", reported, e)
-            return reported  # not cached — retry on the next poll
+            self._relink["retry_at"][pair] = time.monotonic() + LOOKUP_RETRY_SECONDS
+            logger.warning("Relink check failed for %s (next try in %d min): %s",
+                           reported, LOOKUP_RETRY_SECONDS // 60, e)
+            return reported
         self._relink["checked"].add(pair)
         return aliases.get(reported, reported)
+
+    def set_library_lookup(self, lookup) -> None:
+        """``lookup(track_id) -> (title, artist) | None`` from the library."""
+        self._relink["lookup"] = lookup
+
+    def _remember(self, item: dict) -> None:
+        track_id, name = item.get("id"), item.get("name")
+        if track_id and name:
+            artist = ", ".join(a.get("name") or "" for a in item.get("artists") or [])
+            self._relink["meta"][track_id] = (name, artist)
+
+    def _describe(self, track_id: str) -> Optional[tuple]:
+        """(title, artist) without an API call, if we have it."""
+        meta = self._relink["meta"].get(track_id)
+        if meta is None and self._relink["lookup"] is not None:
+            try:
+                meta = self._relink["lookup"](track_id)
+            except Exception as e:
+                logger.warning("Library lookup failed for %s: %s", track_id, e)
+        return meta
 
     def add_alias(self, reported_id: str, library_id: str) -> None:
         """Report ``reported_id`` as ``library_id`` from now on (another
@@ -215,12 +265,20 @@ class SpotifyClient:
 
         Implements MetadataClient protocol.
         """
+        import time
+        known = self._relink["meta"].get(track_id)
+        if known:
+            return known
+        key = ("meta", track_id)
+        if time.monotonic() < self._relink["retry_at"].get(key, 0.0):
+            return None
         try:
             item = self.sp.track(track_id)
-            title = item.get("name")
-            artists = item.get("artists", [])
-            artist = ", ".join(a["name"] for a in artists) if artists else None
-            return (title, artist)
-        except Exception:
+            self._remember(item)
+            return self._relink["meta"].get(track_id)
+        except Exception as e:
+            self._relink["retry_at"][key] = time.monotonic() + LOOKUP_RETRY_SECONDS
+            logger.warning("Metadata lookup failed for %s (next try in %d min): %s",
+                           track_id, LOOKUP_RETRY_SECONDS // 60, e)
             return None
 
