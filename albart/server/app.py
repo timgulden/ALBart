@@ -142,10 +142,14 @@ def _track_info(db: DatabaseClient, tid: str, set_starts: tuple = ()) -> TrackIn
         if start_tid == tid:
             label = start_label
             break
+    title, artist = (track.title, track.artist) if track else (None, None)
+    if track is None and _engine is not None:
+        # Not in the library (yet): the engine knows what Spotify called it.
+        title, artist = _engine.get_track_display(tid)
     return TrackInfo(
         track_id=tid,
-        title=track.title if track else "?",
-        artist=track.artist if track else "?",
+        title=title or "?",
+        artist=artist or "?",
         set_start=label,
     )
 

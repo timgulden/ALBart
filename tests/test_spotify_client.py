@@ -193,6 +193,15 @@ class TestNoPerTrackLookups:
         assert client.get_track_metadata("Y") == ("Song", "Artist")
         assert sp.track_calls == 0
 
+    def test_track_object_of_a_playing_track_is_kept_for_ingestion(self):
+        item = _item("Y", name="Song", artist="Artist")
+        sp = Limited(_playback(item))
+        client = SpotifyClient(sp=sp)
+        client.poll_playback()
+        assert client.get_track_item("Y") == item
+        assert client.get_track_item("never-seen") is None
+        assert sp.track_calls == 0
+
     def test_failed_metadata_lookup_is_not_repeated(self):
         sp = Limited()
         client = SpotifyClient(sp=sp)

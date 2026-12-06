@@ -1079,7 +1079,13 @@ class Engine:
             logger.warning("Ingestion not supported for this playback backend")
             self._ingest_failed.add(track_id)
             return state
-        future = self._ingestion_executor.submit(self._ingest_worker, track_id, sp)
+        # The poll that reported this track already carried its track
+        # object; use it rather than a per-track lookup, which Spotify
+        # rate-limits for hours.
+        item = None
+        if hasattr(self._playback, "get_track_item"):
+            item = self._playback.get_track_item(track_id)
+        future = self._ingestion_executor.submit(self._ingest_worker, track_id, sp, item)
         self._ingestion_futures[track_id] = future
         state = state.model_copy(update={
             "ingesting_tracks": state.ingesting_tracks | {track_id},
@@ -1154,6 +1160,10 @@ class Engine:
     def _library_title_artist(self, track_id: str) -> Optional[tuple[str, str]]:
         track = self._db.get_track(track_id)
         return (track.title, track.artist) if track else None
+
+    def get_track_display(self, track_id: str) -> tuple[str | None, str | None]:
+        """(title, artist) for display — also for a track not in the library yet."""
+        return self._get_track_display(track_id)
 
     def _get_track_display(self, track_id: str) -> tuple[str | None, str | None]:
         """Get display title/artist for a track, from cache/DB/Spotify API."""

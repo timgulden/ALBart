@@ -557,6 +557,29 @@ class TestRelinkedTrackAtStartup:
         assert rig.aliases == {"Y": "t7"} and state.ingesting_tracks == frozenset()
 
 
+    def test_live_capture_ingests_from_the_polled_track_object(self, rig):
+        """No per-track Spotify lookup: those are rate-limited for hours."""
+        import concurrent.futures
+        seen = {}
+        rig.playback.sp = object()
+        rig.playback.get_track_item = lambda tid: {"id": tid, "name": "From the poll"}
+
+        def ingest(track_id, sp, item=None):
+            seen[track_id] = item
+            return False
+
+        class Inline:
+            def submit(self, fn, *args):
+                future = concurrent.futures.Future()
+                future.set_result(fn(*args))
+                return future
+
+        rig.engine._ingest_worker = ingest
+        rig.engine._ingestion_executor = Inline()
+        rig.engine._start_ingestion(rig.engine.get_snapshot(), "unknown-track")
+        assert seen == {"unknown-track": {"id": "unknown-track", "name": "From the poll"}}
+
+
 class TestLibraryCatchup:
     def test_runs_on_its_own_thread_and_updates_the_library_size(self, rig, monkeypatch):
         import threading

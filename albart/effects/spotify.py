@@ -44,6 +44,7 @@ def _same_recording(a: dict, b: dict) -> bool:
 
 # After a failed per-track lookup, wait this long before trying again.
 LOOKUP_RETRY_SECONDS = 600
+REMEMBERED_ITEMS = 20
 
 
 @dataclass(frozen=True)
@@ -181,6 +182,19 @@ class SpotifyClient:
         if track_id and name:
             artist = ", ".join(a.get("name") or "" for a in item.get("artists") or [])
             self._relink["meta"][track_id] = (name, artist)
+            # The whole track object, for the few most recent tracks: live
+            # capture ingests from it instead of asking Spotify again
+            # (per-track lookups are rate-limited for hours at a time).
+            items = self._relink.setdefault("items", {})
+            items.pop(track_id, None)
+            items[track_id] = item
+            while len(items) > REMEMBERED_ITEMS:
+                del items[next(iter(items))]
+
+    def get_track_item(self, track_id: str) -> Optional[dict]:
+        """The Spotify track object for a recently seen track, without an
+        API call; None if it was not seen recently."""
+        return self._relink.get("items", {}).get(track_id)
 
     def _describe(self, track_id: str) -> Optional[tuple]:
         """(title, artist) without an API call, if we have it."""
