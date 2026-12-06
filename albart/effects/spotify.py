@@ -121,11 +121,13 @@ class SpotifyClient:
         """
         reported = item.get("id")
         requested = self._relink["requested"]
-        if not reported or not requested or reported == requested:
+        if not reported or reported == requested:
             return reported
         aliases = self._relink["aliases"]
         if reported in aliases:
             return aliases[reported]
+        if not requested:
+            return reported
         pair = (reported, requested)
         if pair in self._relink["checked"]:
             return reported
@@ -139,6 +141,12 @@ class SpotifyClient:
             return reported  # not cached — retry on the next poll
         self._relink["checked"].add(pair)
         return aliases.get(reported, reported)
+
+    def add_alias(self, reported_id: str, library_id: str) -> None:
+        """Report ``reported_id`` as ``library_id`` from now on (another
+        release of a recording the library already has)."""
+        if reported_id != library_id:
+            self._relink["aliases"][reported_id] = library_id
 
     def play_track(self, track_id: str) -> bool:
         """Start playing a track on the currently active Spotify device.

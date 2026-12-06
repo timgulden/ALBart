@@ -148,3 +148,13 @@ class TestSameRecording:
     def test_empty_metadata_never_matches(self):
         assert not _same_recording({}, {})
         assert not _same_recording({"name": "Song"}, {"name": "Song"})
+
+
+class TestLibraryAlias:
+    def test_alias_applies_even_before_anything_was_requested(self):
+        """After a restart nothing has been requested yet, but ingestion
+        found that the playing ID is another release of a library track."""
+        client = SpotifyClient(sp=FakeSp(_playback(_item("Y"))))
+        assert client.poll_playback().current_track_id == "Y"
+        client.add_alias("Y", "X")
+        assert client.poll_playback().current_track_id == "X"

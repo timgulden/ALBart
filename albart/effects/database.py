@@ -280,6 +280,23 @@ class DatabaseClient:
                     (umap_25d, track_id),
                 )
 
+    def find_same_title_artist(
+        self, title: str, artist: str, exclude_id: str,
+    ) -> Optional[str]:
+        """A navigable library track with this title and artist (any case)
+        under a different ID — another release of the same recording."""
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT track_id FROM tracks
+                       WHERE lower(title) = lower(%s) AND lower(artist) = lower(%s)
+                         AND track_id <> %s AND umap_25d IS NOT NULL
+                       ORDER BY track_id LIMIT 1""",
+                    (title, artist, exclude_id),
+                )
+                row = cur.fetchone()
+                return row[0] if row else None
+
     def get_track(self, track_id: str) -> Optional[TrackRef]:
         with self._conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:

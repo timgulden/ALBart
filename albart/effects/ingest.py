@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 import numpy as np
 
@@ -24,6 +25,17 @@ from albart.pipeline.spotify import normalize_track
 logger = logging.getLogger(__name__)
 
 
+class IngestResult(NamedTuple):
+    """Outcome of ``ingest_track``.  Truthy when the track is usable."""
+    ok: bool
+    # Set when the track turned out to be another release of a recording
+    # already in the library: nothing was stored, use that ID instead.
+    alias_of: Optional[str] = None
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
 def ingest_track(
     track_id: str,
     sp,  # spotipy.Spotify
@@ -33,7 +45,7 @@ def ingest_track(
     clap_processor=None,
     clap_device: str = "cpu",
     norm_target: float = 0.12,
-) -> bool:
+) -> IngestResult:
     """Ingest a single unknown Spotify track into the database.
 
     Fetches metadata, downloads preview + art, computes CLAP embedding
@@ -46,20 +58,37 @@ def ingest_track(
     # Check if already in database with an embedding
     existing = db.get_track_metadata(track_id)
     if existing and existing.get("embedding_status") == "ok":
+        if existing.get("umap_25d") is None and existing.get("embedding_512") is not None:
+            # Embedded earlier but never placed on the map: repair it now.
+            return IngestResult(_project_25d(db, projector, track_id,
+                                             np.asarray(existing["embedding_512"], dtype=np.float32)))
         logger.info("Track %s already ingested — skipping", track_id)
-        return True
+        return IngestResult(True)
 
     # Step 1: Fetch metadata from Spotify
     try:
         item = sp.track(track_id)
     except Exception as e:
         logger.error("Spotify API error for %s: %s", track_id, e)
-        return False
+        return IngestResult(False)
 
     track = normalize_track(item)
     if track is None:
         logger.error("Could not normalize track %s", track_id)
-        return False
+        return IngestResult(False)
+
+    # Spotify often plays a different release of a recording the library
+    # already has (relinking).  Storing it again would put the same song on
+    # the map twice, so treat it as an alias instead.
+    try:
+        twin = db.find_same_title_artist(track["title"], track["artist"], track_id)
+    except Exception as e:
+        logger.warning("Duplicate check failed for %s: %s", track_id, e)
+        twin = None
+    if twin:
+        logger.info("%s — %s is already in the library as %s; not ingesting %s",
+                    track["artist"], track["title"], twin, track_id)
+        return IngestResult(True, alias_of=twin)
 
     logger.info("Ingesting: %s — %s", track["artist"], track["title"])
 
@@ -95,7 +124,7 @@ def ingest_track(
         track["embedding_status"] = "no_preview"
         _upsert_track(db, track)
         logger.warning("No preview available for %s — stored metadata only", track_id)
-        return False
+        return IngestResult(False)
 
     track["embedding_status"] = "pending"
     _upsert_track(db, track)
@@ -103,7 +132,7 @@ def ingest_track(
     # Step 5: Compute CLAP embedding
     if clap_model is None:
         logger.error("No CLAP model provided — cannot embed %s", track_id)
-        return False
+        return IngestResult(False)
 
     try:
         import librosa
@@ -119,27 +148,32 @@ def ingest_track(
         if emb_512 is None:
             logger.warning("Track too short to embed: %s", track_id)
             _update_status(db, track_id, "error")
-            return False
+            return IngestResult(False)
 
     except Exception as e:
         logger.error("Embedding failed for %s: %s", track_id, e)
         _update_status(db, track_id, "error")
-        return False
+        return IngestResult(False)
 
     # Step 6: Store 512D embedding
     db.upsert_embedding(track_id, emb_512)
 
-    # Step 7: Project to 25D via parametric UMAP (if available)
-    if projector is not None:
-        try:
-            umap_25d = projector.project(emb_512)
-            db.upsert_umap_25d(track_id, umap_25d)
-            logger.info("Ingestion complete: %s (512D + 25D)", track_id)
-        except Exception as e:
-            logger.warning("25D projection failed for %s: %s (512D still stored)", track_id, e)
-    else:
-        logger.info("Ingestion complete: %s (512D only, no projector)", track_id)
+    # Step 7: Project to 25D via parametric UMAP.  Without it the track is
+    # stored but the DJ cannot navigate from it, so that is not a success.
+    return IngestResult(_project_25d(db, projector, track_id, emb_512))
 
+
+def _project_25d(db: DatabaseClient, projector, track_id: str, emb_512: np.ndarray) -> bool:
+    """Place an embedded track on the 25D map.  False if it could not be."""
+    if projector is None:
+        logger.warning("No UMAP projector: %s has 512D only and is not navigable", track_id)
+        return False
+    try:
+        db.upsert_umap_25d(track_id, projector.project(emb_512))
+    except Exception as e:
+        logger.warning("25D projection failed for %s: %s (512D still stored)", track_id, e)
+        return False
+    logger.info("Ingestion complete: %s (512D + 25D)", track_id)
     return True
 
 

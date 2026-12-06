@@ -1055,7 +1055,7 @@ class Engine:
                 logger.info("CLAP model loaded for ingestion (device=%s)", device)
             return self._clap_model
 
-    def _ingest_worker(self, track_id: str, sp) -> bool:
+    def _ingest_worker(self, track_id: str, sp):
         """Runs on the ingestion thread: load the model if needed, ingest."""
         from albart.effects.ingest import ingest_track
         clap_model, clap_processor, clap_device = self._get_clap_model()
@@ -1102,7 +1102,15 @@ class Engine:
                 except Exception as e:
                     logger.error("Ingestion failed for %s: %s", tid, e)
                     success = False
-                if success and self._db.get_embedding_25d(tid) is not None:
+                alias_of = getattr(success, "alias_of", None)
+                if alias_of:
+                    # Another release of a library track: from the next
+                    # poll on it is reported under the library's ID.
+                    if hasattr(self._playback, "add_alias"):
+                        self._playback.add_alias(tid, alias_of)
+                    self._ingest_failed.add(tid)     # nothing to ingest, ever
+                    logger.info("%s is the library's %s — using that", tid, alias_of)
+                elif success and self._db.get_embedding_25d(tid) is not None:
                     logger.info("Ingestion complete: %s", tid)
                     state = state.model_copy(update={
                         "total_tracks": self._db.get_total_tracks(),
