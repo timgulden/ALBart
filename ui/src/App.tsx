@@ -1,6 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 
-const API = 'http://127.0.0.1:8765/api'
+// The DJ server.  Override with VITE_API_HOST (e.g. to run the UI against a
+// test server) — the default is the local DJ.
+const API_HOST: string = import.meta.env.VITE_API_HOST ?? 'http://127.0.0.1:8765'
+const API = `${API_HOST}/api`
 
 interface TrackInfo {
   track_id: string
@@ -31,7 +34,9 @@ interface OrbitProgress {
 }
 
 interface Status {
-  playing: boolean
+  playing: boolean            // DJ engine is running
+  engine_alive?: boolean
+  spotify_playing?: boolean   // Spotify is actually playing right now
   current_track: TrackInfo | null
   progress_ms: number
   duration_ms: number
@@ -62,6 +67,21 @@ interface SystemStatus {
   listener: ProcessStatus
 }
 
+type ApiResult = Record<string, unknown>
+
+const jsonBody = (method: string, body: unknown): RequestInit => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+/** Trimmed, non-empty lines — how the server sees an edited list. */
+const cleanList = (lines: string[]): string[] =>
+  lines.map(l => l.trim()).filter(l => l.length > 0)
+
+const sameList = (a: string[], b: string[]): boolean =>
+  a.length === b.length && a.every((v, i) => v === b[i])
+
 function App() {
   const [status, setStatus] = useState<Status | null>(null)
   const [mood, setMood] = useState('')
@@ -73,7 +93,6 @@ function App() {
   const [moodPending, setMoodPending] = useState(false)
   const [moodDescriptors, setMoodDescriptors] = useState<string[]>([])
   const [moodApplied, setMoodApplied] = useState(false)
-  const [moodThreshold, setMoodThreshold] = useState(0.35)
   const [volume, setVolume] = useState(50)
   const [progress, setProgress] = useState(0)   // ms, ticks locally
   const [duration, setDuration] = useState(0)    // ms, from status poll
@@ -81,7 +100,6 @@ function App() {
   const [seeking, setSeeking] = useState(false)  // true while user drags
   const [seekPos, setSeekPos] = useState(0)      // position while dragging
   const volumeSentAt = useRef(0)      // timestamp: suppress poll volume until elapsed
-  const volumeSentVal = useRef(0)    // the volume value we sent (suppress poll snap-back)
   const seekSentAt = useRef(0)        // timestamp: suppress poll progress until elapsed
   const seekSentPos = useRef(0)       // the position we seeked to
   const [error, setError] = useState('')
@@ -92,6 +110,51 @@ function App() {
   const [orbitPending, setOrbitPending] = useState(false)
   const [orbitApplied, setOrbitApplied] = useState(false)
   const [orbitAllowSameArtist, setOrbitAllowSameArtist] = useState(false)
+  const [connected, setConnected] = useState(true)   // false once status polls keep failing
+  const [busy, setBusy] = useState<string | null>(null)  // name of the action in flight
+  const pollFailures = useRef(0)
+  const paramSentAt = useRef(0)       // suppress poll sync of sliders right after a drag
+  const moodTouched = useRef(false)   // user has edited the mood editor in this page
+  const orbitTouched = useRef(false)
+  const orbitAppliedAt = useRef(0)    // an applied orbit takes one engine tick to show up
+  const volumeTimer = useRef<number | undefined>(undefined)
+  const moodDescRef = useRef<string[]>([])
+  const orbitDescRef = useRef<string[]>([])
+  moodDescRef.current = moodDescriptors
+  orbitDescRef.current = orbitDescriptions
+
+  // One place for every state-changing request: reports network failures,
+  // HTTP errors and the server's {"error": ...} replies instead of
+  // failing silently.  Returns null on failure.
+  const api = useCallback(async (path: string, init?: RequestInit): Promise<ApiResult | null> => {
+    try {
+      const res = await fetch(`${API}${path}`, { ...init, signal: AbortSignal.timeout(30000) })
+      const data = await res.json().catch(() => null) as ApiResult | null
+      if (!res.ok) {
+        setError(`Request failed (${res.status})`)
+        return null
+      }
+      if (data && typeof data.error === 'string') {
+        setError(data.error)
+        return null
+      }
+      setError(data && typeof data.warning === 'string' ? data.warning : '')
+      return data ?? {}
+    } catch {
+      setError('Could not reach the DJ server')
+      return null
+    }
+  }, [])
+
+  // Run one action at a time, so a slow request cannot be fired twice.
+  const guarded = useCallback(async (name: string, fn: () => Promise<unknown>) => {
+    setBusy(name)
+    try {
+      await fn()
+    } finally {
+      setBusy(null)
+    }
+  }, [])
 
   // Poll status
   useEffect(() => {
@@ -100,9 +163,14 @@ function App() {
       while (active) {
         try {
           const [statusRes, systemRes] = await Promise.all([
-            fetch(`${API}/status`),
-            fetch(`${API}/system`),
+            fetch(`${API}/status`, { signal: AbortSignal.timeout(4000) }),
+            fetch(`${API}/system`, { signal: AbortSignal.timeout(4000) }),
           ])
+          if (!statusRes.ok) throw new Error(`status ${statusRes.status}`)
+          if (active) {
+            pollFailures.current = 0
+            setConnected(true)
+          }
           if (active && statusRes.ok) {
             const data: Status = await statusRes.json()
             const seekLocked = Date.now() <= seekSentAt.current + 5000
@@ -125,19 +193,43 @@ function App() {
                 setVolume(data.volume)
               }
             }
-            // Sync local mood/orbit "applied" flags with server
-            // (clears UI indicators after a server restart)
-            if (data.mood_descriptors.length === 0) {
-              setMoodApplied(false)
+            // Sliders follow the server unless the user just moved them.
+            if (Date.now() > paramSentAt.current + 5000) {
+              setTemperature(data.temperature)
+              setSetDist(data.set_distance)
             }
-            if (!data.orbit_active) {
-              setOrbitApplied(false)
+            // Mood editor: after a reload, show the mood the server is
+            // actually applying; otherwise "applied" means the editor
+            // matches the server.
+            const localMood = cleanList(moodDescRef.current)
+            if (localMood.length === 0 && !moodTouched.current && data.mood_descriptors.length > 0) {
+              setMoodDescriptors(data.mood_descriptors)
+              setMoodApplied(true)
+            } else {
+              setMoodApplied(localMood.length > 0 && sameList(localMood, cleanList(data.mood_descriptors)))
+            }
+            // Orbit editor: same, from the server's anchors.  A just-applied
+            // orbit only appears after the engine's next tick.
+            const serverOrbit = data.orbit_active ? data.orbit_anchors.map(a => a.description) : []
+            const localOrbit = cleanList(orbitDescRef.current)
+            if (localOrbit.length === 0 && !orbitTouched.current && serverOrbit.length > 0) {
+              setOrbitDescriptions(serverOrbit)
+              setOrbitApplied(true)
+            } else if (Date.now() > orbitAppliedAt.current + 8000) {
+              setOrbitApplied(
+                serverOrbit.length > 0 && serverOrbit.every(d => localOrbit.includes(d)),
+              )
             }
           }
           if (active && systemRes.ok) {
             setSystem(await systemRes.json())
           }
-        } catch { /* server not running */ }
+        } catch {
+          // Server not running, hung or erroring: say so after a few misses
+          // rather than showing the last state as if it were live.
+          pollFailures.current += 1
+          if (active && pollFailures.current >= 3) setConnected(false)
+        }
         await new Promise(r => setTimeout(r, 1000))
       }
     }
@@ -145,70 +237,51 @@ function App() {
     return () => { active = false }
   }, [])
 
-  const startSession = useCallback(async () => {
-    setError('')
-    try {
-      // If orbit is configured, use first anchor as seed so the DJ
-      // starts in the right neighborhood instead of a random track
-      let effectiveSeed = seed || undefined
-      if (!effectiveSeed && orbitApplied && orbitDescriptions.length > 0) {
-        effectiveSeed = orbitDescriptions[0]
-      }
-      await fetch(`${API}/start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          seed: effectiveSeed,
-          temperature,
-          set_distance: setDist,
-          mood: mood || undefined,
-        }),
-      })
-      // Re-apply orbit to the fresh engine
-      if (orbitApplied && orbitDescriptions.length > 0) {
-        await fetch(`${API}/orbit/apply`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ descriptions: orbitDescriptions, allow_same_artist: orbitAllowSameArtist }),
-        })
-      }
-    } catch {
-      setError('Could not connect to DJ server')
+  const startSession = useCallback(() => guarded('start', async () => {
+    // If orbit is configured, use first anchor as seed so the DJ
+    // starts in the right neighborhood instead of a random track
+    let effectiveSeed = seed || undefined
+    if (!effectiveSeed && orbitApplied && orbitDescriptions.length > 0) {
+      effectiveSeed = orbitDescriptions[0]
     }
-  }, [seed, temperature, setDist, mood, orbitApplied, orbitDescriptions, orbitAllowSameArtist])
+    const started = await api('/start', jsonBody('POST', {
+      seed: effectiveSeed,
+      temperature,
+      set_distance: setDist,
+      mood: mood || undefined,
+    }))
+    // Re-apply orbit to the fresh engine
+    if (started && orbitApplied && orbitDescriptions.length > 0) {
+      await api('/orbit/apply', jsonBody('PUT', {
+        descriptions: orbitDescriptions, allow_same_artist: orbitAllowSameArtist,
+      }))
+    }
+  }), [api, guarded, seed, temperature, setDist, mood, orbitApplied, orbitDescriptions, orbitAllowSameArtist])
 
-  const pauseSession = useCallback(async () => {
-    await fetch(`${API}/pause`, { method: 'POST' })
-  }, [])
+  const pauseSession = useCallback(
+    () => guarded('pause', () => api('/pause', { method: 'POST' })), [api, guarded])
 
-  const resumeSession = useCallback(async () => {
-    await fetch(`${API}/resume`, { method: 'POST' })
-  }, [])
+  const resumeSession = useCallback(
+    () => guarded('resume', () => api('/resume', { method: 'POST' })), [api, guarded])
 
-  const skip = useCallback(async () => {
-    await fetch(`${API}/skip`, { method: 'POST' })
-  }, [])
+  const skip = useCallback(
+    () => guarded('skip', () => api('/skip', { method: 'POST' })), [api, guarded])
 
   const updateTemperature = useCallback(async (t: number) => {
     setTemperature(t)
-    await fetch(`${API}/temperature`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ temperature: t }),
-    })
-  }, [])
+    paramSentAt.current = Date.now()
+    await api('/temperature', jsonBody('PUT', { temperature: t }))
+  }, [api])
 
   const updateSetDist = useCallback(async (d: number) => {
     setSetDist(d)
-    await fetch(`${API}/set_distance`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ set_distance: d }),
-    })
-  }, [])
+    paramSentAt.current = Date.now()
+    await api('/set_distance', jsonBody('PUT', { set_distance: d }))
+  }, [api])
 
   const interpretMood = useCallback(async () => {
     if (!mood.trim()) return
+    moodTouched.current = true
     setMoodPending(true)
     setMoodApplied(false)
     setError('')
@@ -249,18 +322,11 @@ function App() {
     }
   }, [moodDescriptors])
 
-  const updateMoodThreshold = useCallback(async (t: number) => {
-    setMoodThreshold(t)
-    await fetch(`${API}/mood_threshold`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ threshold: t }),
-    })
-  }, [])
-
   // Local progress ticker (pauses while user is dragging)
   useEffect(() => {
-    if (!status?.playing || duration <= 0 || seeking) return
+    // Only tick while Spotify is really playing — a paused or stopped
+    // player must not look like it is progressing.
+    if (!status?.playing || status?.spotify_playing === false || duration <= 0 || seeking) return
     const tick = setInterval(() => {
       const seekLocked = Date.now() <= seekSentAt.current + 5000
       const base = seekLocked ? seekSentPos.current : (status?.progress_ms ?? 0)
@@ -269,11 +335,14 @@ function App() {
       setProgress(Math.min(base + elapsed, duration))
     }, 250)
     return () => clearInterval(tick)
-  }, [status?.playing, status?.progress_ms, duration, lastPollTime, seeking])
+  }, [status?.playing, status?.spotify_playing, status?.progress_ms, duration, lastPollTime, seeking])
 
   const onSeekStart = useCallback(() => {
+    // Start from where the track is, so a press with no drag does not
+    // jump to wherever the previous seek ended.
+    setSeekPos(progress)
     setSeeking(true)
-  }, [])
+  }, [progress])
 
   const onSeekMove = useCallback((ms: number) => {
     setSeekPos(ms)
@@ -286,60 +355,42 @@ function App() {
     setLastPollTime(Date.now())
     seekSentAt.current = Date.now()
     seekSentPos.current = seekPos
-    if (status) {
-      status.progress_ms = seekPos
-    }
     setSeeking(false)
-    await fetch(`${API}/seek`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ position_ms: Math.round(seekPos) }),
-    })
-  }, [seekPos, status])
+    await api('/seek', jsonBody('PUT', { position_ms: Math.round(seekPos) }))
+  }, [api, seekPos])
 
   // No device polling — volume is set locally, not synced from Spotify
   // (avoids extra API calls that contribute to rate limiting)
 
-  const updateVolume = useCallback(async (v: number) => {
+  const updateVolume = useCallback((v: number) => {
     setVolume(v)
     volumeSentAt.current = Date.now()
-    volumeSentVal.current = v
-    await fetch(`${API}/volume`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ volume: v }),
-    })
-  }, [])
+    // One request once the drag settles, not one per step: each is a
+    // Spotify API call, and they can arrive out of order.
+    window.clearTimeout(volumeTimer.current)
+    volumeTimer.current = window.setTimeout(() => {
+      volumeSentAt.current = Date.now()
+      void api('/volume', jsonBody('PUT', { volume: v }))
+    }, 250)
+  }, [api])
 
-  const newSet = useCallback(async () => {
-    await fetch(`${API}/new_set`, { method: 'POST' })
-  }, [])
-
-  const toggleMode = useCallback(async () => {
-    const newMode = status?.mode === 'roomear' ? 'exact' : 'roomear'
-    await fetch(`${API}/mode`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: newMode }),
-    })
-  }, [status?.mode])
+  const newSet = useCallback(
+    () => guarded('newset', () => api('/new_set', { method: 'POST' })), [api, guarded])
 
   const toggleMapView = useCallback(async () => {
     const running = system?.mapview.running
-    await fetch(`${API}/mapview/${running ? 'stop' : 'start'}`, { method: 'POST' })
-  }, [system])
+    await api(`/mapview/${running ? 'stop' : 'start'}`, { method: 'POST' })
+  }, [api, system])
 
   const toggleDjActive = useCallback(async () => {
     const newActive = !(status?.dj_active ?? true)
-    await fetch(`${API}/dj_active`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dj_active: newActive }),
-    })
-  }, [status?.dj_active])
+    await api('/dj_active', jsonBody('PUT', { dj_active: newActive }))
+  }, [api, status?.dj_active])
 
   const interpretOrbit = useCallback(async () => {
     if (!orbitJourney.trim()) return
+    orbitTouched.current = true
+    orbitAppliedAt.current = 0
     setOrbitPending(true)
     setOrbitApplied(false)
     setError('')
@@ -374,6 +425,7 @@ function App() {
       if (data.error) {
         setError(data.error)
       } else {
+        orbitAppliedAt.current = Date.now()
         setOrbitApplied(true)
       }
     } catch {
@@ -382,34 +434,33 @@ function App() {
   }, [orbitDescriptions, orbitAllowSameArtist])
 
   const clearOrbit = useCallback(async () => {
-    await fetch(`${API}/orbit`, { method: 'DELETE' })
+    if (!await api('/orbit', { method: 'DELETE' })) return
+    orbitTouched.current = true
+    orbitAppliedAt.current = 0
     setOrbitApplied(false)
     setOrbitDescriptions([])
     setOrbitJourney('')
-  }, [])
+  }, [api])
 
   const clearMood = useCallback(async () => {
-    await fetch(`${API}/mood`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ descriptors: [] }),
-    })
+    if (!await api('/mood', jsonBody('PUT', { descriptors: [] }))) return
+    moodTouched.current = true
     setMoodApplied(false)
     setMoodDescriptors([])
     setMood('')
-  }, [])
+  }, [api])
 
-  const playNow = useCallback(async (trackId: string) => {
-    await fetch(`${API}/play/${trackId}`, { method: 'POST' })
+  const playNow = useCallback((trackId: string) => guarded('play', async () => {
+    if (!await api(`/play/${trackId}`, { method: 'POST' })) return
     setSearchQuery('')
     setSearchResults([])
-  }, [])
+  }), [api, guarded])
 
-  const queueNext = useCallback(async (trackId: string) => {
-    await fetch(`${API}/queue/${trackId}`, { method: 'POST' })
+  const queueNext = useCallback((trackId: string) => guarded('queue', async () => {
+    if (!await api(`/queue/${trackId}`, { method: 'POST' })) return
     setSearchQuery('')
     setSearchResults([])
-  }, [])
+  }), [api, guarded])
 
   const doSearch = useCallback(async () => {
     if (searchQuery.length < 2) return
@@ -420,6 +471,9 @@ function App() {
   }, [searchQuery])
 
   const isPlaying = status?.playing ?? false
+  const djPaused = isPlaying && status?.dj_active === false
+  const spotifySilent = isPlaying && status?.spotify_playing === false
+  const engineStopped = connected && status != null && !status.playing
 
   return (
     <div style={{
@@ -436,9 +490,33 @@ function App() {
         <div style={{ flex: 1 }}>
           {/* Now Playing + controls */}
           <Card accent>
+            {!connected && (
+              <Banner color="#e74c3c">
+                Lost connection to the DJ server — this is the last known state, not live.
+              </Banner>
+            )}
+            {engineStopped && status?.current_track && (
+              <Banner color="#e74c3c">
+                The DJ engine has stopped. Press Start to restart it.
+              </Banner>
+            )}
+            {connected && djPaused && (
+              <Banner color="#f0c040">
+                {spotifySilent
+                  ? 'DJ paused. Press Resume to carry on.'
+                  : 'The DJ is not picking tracks — the music stops after this track unless you press Resume.'}
+              </Banner>
+            )}
+            {connected && !djPaused && spotifySilent && (
+              <Banner color="#f0c040">
+                Spotify is not playing right now.
+              </Banner>
+            )}
             {status?.current_track ? (
               <>
-                <div style={{ fontSize: 13, color: '#888', marginBottom: 4 }}>Now Playing</div>
+                <div style={{ fontSize: 13, color: '#888', marginBottom: 4 }}>
+                  {!isPlaying ? 'Last Played' : spotifySilent ? 'Not Playing' : 'Now Playing'}
+                </div>
                 <div style={{ fontSize: 24, fontWeight: 600, color: '#fff' }}>
                   {status.current_track.title}
                 </div>
@@ -454,17 +532,21 @@ function App() {
                   <span style={{ flex: 1 }} />
                   {isPlaying && status?.dj_active !== false && (
                     <>
-                      <button onClick={skip} style={btnStyle('#4a6cf7')}>Skip</button>
-                      <button onClick={pauseSession} style={btnStyle('#e74c3c')}>Pause</button>
+                      <button onClick={skip} disabled={busy !== null}
+                        style={btnStyle(busy === 'skip' ? '#555' : '#4a6cf7')}>Skip</button>
+                      <button onClick={pauseSession} disabled={busy !== null}
+                        style={btnStyle('#e74c3c')}>Pause</button>
                     </>
                   )}
                   {isPlaying && status?.dj_active === false && (
-                    <button onClick={resumeSession} style={btnStyle('#2ecc71')}>Resume</button>
+                    <button onClick={resumeSession} disabled={busy !== null}
+                      style={btnStyle('#2ecc71')}>Resume</button>
                   )}
                 </div>
                 {isPlaying && (
                   <div style={{ marginTop: 6, textAlign: 'right' }}>
-                    <button onClick={newSet} style={btnStyle('#7c3aed')}>New Set</button>
+                    <button onClick={newSet} disabled={busy !== null}
+                      style={btnStyle(busy === 'newset' ? '#555' : '#7c3aed')}>New Set</button>
                   </div>
                 )}
                 {/* Progress bar */}
@@ -506,14 +588,19 @@ function App() {
                   </div>
                 )}
               </>
-            ) : (
-              <div style={{ display: 'flex', gap: 8 }}>
+            ) : null}
+            {/* Start: when there is no session, and when the engine has stopped */}
+            {(!status?.current_track || engineStopped) && (
+              <div style={{ display: 'flex', gap: 8, marginTop: status?.current_track ? 12 : 0 }}>
                 <input
                   type="text" placeholder="Seed track (optional)"
                   value={seed} onChange={e => setSeed(e.target.value)}
                   style={{ ...inputStyle, flex: 1 }}
                 />
-                <button onClick={startSession} style={btnStyle('#4a6cf7')}>Start</button>
+                <button onClick={startSession} disabled={busy !== null}
+                  style={btnStyle(busy === 'start' ? '#555' : '#4a6cf7')}>
+                  {busy === 'start' ? 'Starting...' : 'Start'}
+                </button>
               </div>
             )}</Card>
 
@@ -549,9 +636,9 @@ function App() {
                     <span style={{ flex: 1 }}>
                       {t.title} — <span style={{ color: '#888' }}>{t.artist}</span>
                     </span>
-                    <button onClick={() => queueNext(t.track_id)}
+                    <button onClick={() => queueNext(t.track_id)} disabled={busy !== null}
                       style={smallBtn('#2ecc71')}>Next</button>
-                    <button onClick={() => playNow(t.track_id)}
+                    <button onClick={() => playNow(t.track_id)} disabled={busy !== null}
                       style={smallBtn('#4a6cf7')}>Now</button>
                   </div>
                 ))}
@@ -627,7 +714,7 @@ function App() {
               <span style={{ flex: 1, textAlign: 'center' }}>
                 {status?.dj_active !== false
                   ? <span style={{ color: '#2ecc71' }}>DJ picks tracks</span>
-                  : <span style={{ color: '#e74c3c' }}>following Spotify</span>}
+                  : <span style={{ color: '#e74c3c' }}>DJ not picking tracks</span>}
               </span>
             </div>
           </Card>
@@ -639,7 +726,7 @@ function App() {
               rows={2}
               placeholder="Describe a 3-hour musical journey..."
               value={orbitJourney}
-              onChange={e => { setOrbitJourney(e.target.value); setOrbitApplied(false) }}
+              onChange={e => { orbitTouched.current = true; setOrbitJourney(e.target.value) }}
               style={{ ...inputStyle, width: '100%', resize: 'vertical' }}
             />
             <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
@@ -654,7 +741,16 @@ function App() {
               </button>
               {(orbitJourney || orbitDescriptions.length > 0) && (
                 <button
-                  onClick={() => { setOrbitJourney(''); setOrbitDescriptions([]); setOrbitApplied(false) }}
+                  onClick={() => {
+                    // With an orbit running, Clear must clear the running
+                    // orbit too — not just hide it from this editor.
+                    if (status?.orbit_active) {
+                      if (window.confirm('Clear the running orbit?')) void clearOrbit()
+                      return
+                    }
+                    orbitTouched.current = true
+                    setOrbitJourney(''); setOrbitDescriptions([]); setOrbitApplied(false)
+                  }}
                   style={btnStyle('#e74c3c')}
                 >
                   Clear
@@ -676,6 +772,8 @@ function App() {
                     rows={6}
                     value={orbitDescriptions.join('\n')}
                     onChange={e => {
+                      orbitTouched.current = true
+                      orbitAppliedAt.current = 0
                       setOrbitDescriptions(e.target.value.split('\n'))
                       setOrbitApplied(false)
                     }}
@@ -723,7 +821,7 @@ function App() {
             <textarea
               rows={3}
               placeholder="Chill dinner party, nothing harsh, but not classical either"
-              value={mood} onChange={e => { setMood(e.target.value); setMoodApplied(false) }}
+              value={mood} onChange={e => { moodTouched.current = true; setMood(e.target.value) }}
               style={{ ...inputStyle, width: '100%', resize: 'vertical' }}
             />
             <button
@@ -750,6 +848,7 @@ function App() {
                     rows={8}
                     value={moodDescriptors.join('\n')}
                     onChange={e => {
+                      moodTouched.current = true
                       setMoodDescriptors(e.target.value.split('\n'))
                       setMoodApplied(false)
                     }}
@@ -835,6 +934,18 @@ function Card({ children, accent }: { children: React.ReactNode; accent?: boolea
     <div style={{
       background: '#16213e', borderRadius: 12, padding: 22, marginBottom: 18,
       borderLeft: accent ? '4px solid #4a6cf7' : 'none',
+    }}>
+      {children}
+    </div>
+  )
+}
+
+function Banner({ children, color }: { children: React.ReactNode; color: string }) {
+  return (
+    <div style={{
+      marginBottom: 12, padding: '10px 14px', borderRadius: 8,
+      background: `${color}22`, color, fontSize: 14, fontWeight: 600,
+      border: `1px solid ${color}55`,
     }}>
       {children}
     </div>
@@ -1069,7 +1180,7 @@ function OrbitViewer({ anchors, progress, onClose }: {
               }}
             >
               <img
-                src={`http://127.0.0.1:8765${a.art_url}`}
+                src={`${API_HOST}${a.art_url}`}
                 alt={a.title}
                 style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                 draggable={false}
@@ -1108,7 +1219,7 @@ function OrbitViewer({ anchors, progress, onClose }: {
               zIndex: 10,
             }}>
               <img
-                src={`http://127.0.0.1:8765${a.art_url}`}
+                src={`${API_HOST}${a.art_url}`}
                 alt={a.title}
                 style={{ width: tipW, height: tipW, objectFit: 'cover' }}
               />

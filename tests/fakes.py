@@ -156,9 +156,14 @@ class FakePlayback:
         self.is_playing = False
 
     def resume(self) -> bool:
-        return self.play_ok
+        if not self.play_ok or self.current is None:
+            return False
+        self.started_at = self.clock.now - self.progress_ms / 1000.0
+        self.is_playing = True
+        return True
 
     def pause(self) -> bool:
+        self._advance()
         self.is_playing = False
         return True
 
