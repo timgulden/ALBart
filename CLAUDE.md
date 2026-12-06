@@ -39,7 +39,8 @@ These are the rules new code must follow. Existing code falls short in places; s
 Two threads exist: the engine's poll loop and the FastAPI request threads. The poll loop is the only place that runs logic and publishes a new `DJState`. Request threads hand work to it:
 
 - a single-field setting → `engine.update_param(name, value)`
-- anything that reads state and then writes it (skip, new set, apply orbit, set mood) → `engine.enqueue_action(...)`, applied by the poll loop at the top of its next tick
+- a state edit that reads state and then writes it (apply orbit, clear orbit, queue a track) → `engine.enqueue_action(...)`, applied by the poll loop at the top of its next tick
+- a request for a track (skip, new set, play) → `engine.skip()` / `new_set()` / `play()`: these hand the request to the poll loop, wake it, and wait for the outcome. The loop runs it through the same pick path as the end of a track (`on_skip` / `on_new_set` / `on_override` in `core/navigation.py`). A request that starts no track changes nothing.
 
 A request thread must never do read-state → compute → write-state itself, even under the lock: the poll loop may publish in between and one of the two updates is silently lost.
 
@@ -140,10 +141,10 @@ Use the `logging` module throughout. No bare `print` except in CLI entry points 
 
 Places where the code does not yet meet the principles above. Fix them when working nearby; do not copy them.
 
-- `engine.skip()` and `engine.new_set()` run on request threads, do read → compute → write on `DJState`, and each carries its own copy of the pick-and-play sequence.
-- `engine.py` (~1000 lines) contains decision logic that belongs in `core/`.
-- `server/app.py` (~900 lines) is not thin: it makes Claude API calls inline, hard-codes the model ID in four places, and reaches into engine internals (`_engine.playback`, `_engine.db`, `_engine._execute_mood_mask`, `_engine._udp`).
-- Engine paths (skip, new set, command dispatch, ingestion) have no tests; only `core/` is covered.
+- `engine.py` (~1100 lines) still contains some decision logic that belongs in `core/`.
+- `server/app.py` (~900 lines) is not thin: it makes Claude API calls inline and reaches into engine internals (`_engine.playback`, `_engine.db`, `_engine._execute_mood_mask`, `_engine._udp`).
+- `engine.update_param` writes the field directly as well as queueing it (so snapshots show it at once); it is safe only because it is a single-field write that the queue re-applies.
+- Ingestion and the Spotify client are tested only against fakes.
 - `tools/test_transit.py` imports the deleted `albart/orbit.py`.
 
 ---

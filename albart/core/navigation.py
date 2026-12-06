@@ -23,6 +23,7 @@ from albart.core.commands import (
 )
 from albart.core.neighbor import build_neighbor_query
 from albart.core.orbit_logic import (
+    DWELL_DURATION,
     advance_transit_step,
     record_played,
     should_leave_dwell,
@@ -312,18 +313,7 @@ def _initiate_pick(
 
     # ── Long hop (set change) ────────────────────────────────────────
     if time_since_hop >= state.hop_interval_seconds and len(state.history) >= 2:
-        state = state.model_copy(update={
-            "hop_time_before_pick": state.last_hop_time,
-            "last_hop_time": now,
-            "pending_hop_type": "NEW SET",
-        })
-        prev_tid = state.history[-2]
-        commands.append(ComputeLongHopTargetCommand(
-            prev_track_id=prev_tid,
-            current_track_id=last_tid,
-            hop_multiplier=state.hop_multiplier,
-        ))
-        return LogicResult(state=state, commands=commands)
+        return _initiate_long_hop(state, now, commands)
 
     # ── Normal hop ───────────────────────────────────────────────────
     query = build_neighbor_query(
@@ -333,6 +323,25 @@ def _initiate_pick(
         hop_type="normal",
     )
     commands.append(query)
+    return LogicResult(state=state, commands=commands)
+
+
+def _initiate_long_hop(
+    state: DJState,
+    now: float,
+    commands: list[Command],
+) -> LogicResult:
+    """Start a set change: jump along the recent trajectory."""
+    state = state.model_copy(update={
+        "hop_time_before_pick": state.last_hop_time,
+        "last_hop_time": now,
+        "pending_hop_type": "NEW SET",
+    })
+    commands.append(ComputeLongHopTargetCommand(
+        prev_track_id=state.history[-2],
+        current_track_id=state.history[-1],
+        hop_multiplier=state.hop_multiplier,
+    ))
     return LogicResult(state=state, commands=commands)
 
 
@@ -473,6 +482,11 @@ def on_neighbors_found(
 
     # Nothing is playing (recovering from a stall) or the current track is
     # about to end: start the pick now rather than a poll later.
+    if state.play_now:
+        return LogicResult(
+            state=state,
+            commands=[PlayTrackCommand(track_id=next_tid)],
+        )
     stalled = state.idle_since is not None and state.idle_was_playing
     playback = state.playback
     ending = (
@@ -558,6 +572,7 @@ def on_pick_failed(state: DJState) -> DJState:
     it had claimed (orbit phase and transit step, the set-change timer and
     label), so the next attempt makes the same move again."""
     updates: dict = {
+        "play_now": False,
         "pending_hop_type": None,
         "orbit_picked": False,
         "orbit_before_pick": None,
@@ -603,6 +618,7 @@ def on_track_played(
             "monitored_track": None,
             "pending_hop_type": None,
             "orbit_picked": False,
+            "play_now": False,
             "playback": _fresh_playback(state, track_id, now),
             "last_play_time": now,
             "idle_since": None,
@@ -638,6 +654,7 @@ def on_track_played(
         "last_play_time": now,
         "orbit_before_pick": None,
         "hop_time_before_pick": None,
+        "play_now": False,
         # Whatever was known about an earlier stop no longer applies: if
         # this track fails to come up, that is a stall, not a user pause.
         "idle_since": None,
@@ -649,6 +666,70 @@ def on_track_played(
         commands=commands,
         log_message=hop_label,
     )
+
+
+# ---------------------------------------------------------------------------
+# on_skip / on_new_set — the user asked for the next track now
+# ---------------------------------------------------------------------------
+
+def on_skip(state: DJState, now: float) -> LogicResult:
+    """Skip: move on to the next track immediately.
+
+    Uses the same pick path as the end of a track.  If the DJ has already
+    chosen what comes next, that track is played (so a skip never spends
+    an extra orbit step); otherwise a pick is made and started at once.
+    Asking for a track puts a paused DJ back in control.
+    """
+    if not state.history:
+        return LogicResult(state=state, log_message="Skip ignored — nothing has played yet")
+    state = state.model_copy(update={"dj_active": True, "play_now": True})
+    if state.next_pick is not None:
+        return LogicResult(
+            state=state,
+            commands=[PlayTrackCommand(track_id=state.next_pick)],
+            log_message="Skip — starting the pending pick",
+        )
+    result = _initiate_pick(state, now, [])
+    return result.model_copy(update={"log_message": "Skip — picking the next track"})
+
+
+def on_new_set(state: DJState, now: float) -> LogicResult:
+    """New Set: change musical neighbourhood now.
+
+    * Orbit, dwelling: leave for the next anchor (start its transit).
+    * Orbit, in transit: arrive — start dwelling at the anchor ahead.
+    * Otherwise: a long hop along the recent trajectory (a plain hop
+      while there is too little history to extrapolate from).
+    A pending pick is dropped first, giving back whatever it had claimed.
+    """
+    if not state.history:
+        return LogicResult(state=state, log_message="New set ignored — nothing has played yet")
+    if state.next_pick is not None:
+        state = on_pick_failed(state).model_copy(update={
+            "next_pick": None, "monitored_track": None,
+        })
+    state = state.model_copy(update={"dj_active": True, "play_now": True})
+
+    if state.orbit is not None:
+        orbit = state.orbit
+        if orbit.phase == OrbitPhase.DWELL:
+            orbit = orbit.model_copy(update={"dwell_start_mono": now - DWELL_DURATION})
+        else:
+            orbit = orbit.model_copy(update={"arrived": True})
+        result = _initiate_orbit_pick(state.model_copy(update={"orbit": orbit}), now, [])
+        # Giving the step back must not undo the user's request itself.
+        result_state = result.state.model_copy(update={"orbit_before_pick": state.orbit})
+        return LogicResult(state=result_state, commands=result.commands,
+                           log_message="New set — moving the orbit on")
+
+    if len(state.history) >= 2:
+        result = _initiate_long_hop(state, now, [])
+        return result.model_copy(update={"log_message": "New set — long hop"})
+
+    state = state.model_copy(update={"pending_hop_type": "NEW SET", "last_hop_time": now})
+    query = build_neighbor_query(
+        state, target_track_id=state.history[-1], space="25d", hop_type="normal")
+    return LogicResult(state=state, commands=[query], log_message="New set")
 
 
 # ---------------------------------------------------------------------------

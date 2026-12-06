@@ -414,3 +414,103 @@ class TestOrbitTransit:
         labels = [label for _, label in state.set_starts]
         assert labels.count("ORBIT TRANSIT") == 1 and labels.count("ORBIT DWELL") == 1
         assert state.orbit.phase.value == "dwell" and state.orbit.current_index == 1
+
+
+class TestRequestsRunOnThePollLoop:
+    def test_skip_from_another_thread_is_executed_by_the_loop_thread(self, rig):
+        import threading
+        writers = []
+        real_publish = rig.engine._publish
+
+        def publish(state):
+            writers.append(threading.current_thread().name)
+            real_publish(state)
+
+        rig.engine._publish = publish
+        loop = threading.Thread(target=rig.engine.run, name="dj-loop", daemon=True)
+        loop.start()
+        try:
+            for _ in range(200):                      # wait for the loop to be up
+                if rig.engine._loop_thread is loop:
+                    break
+                threading.Event().wait(0.01)
+            writers.clear()
+            started = rig.engine.skip()               # called from this (test) thread
+            assert started is not None
+            assert rig.playback.plays[-1] == started
+            assert rig.engine.get_snapshot().history[-1] == started
+            assert writers and set(writers) == {"dj-loop"}
+            assert rig.engine.new_set() is not None
+            assert rig.engine.play("t20")
+            assert set(writers) == {"dj-loop"}
+        finally:
+            rig.engine.request_stop()
+            loop.join(timeout=5)
+        assert not loop.is_alive()
+
+    def test_skip_plays_the_pending_pick_without_spending_another_orbit_step(self, rig):
+        from albart.core.state import OrbitAnchorState, OrbitState
+        rig.engine.update_param("orbit", OrbitState(anchors=(
+            OrbitAnchorState(description="A", track_id="t2"),
+            OrbitAnchorState(description="B", track_id="t27"),
+        ), dwell_start_mono=rig.clock.now - 10_000))
+        run(rig, 10)
+        state = rig.engine.get_snapshot()
+        pick, remaining = state.next_pick, state.orbit.transit_remaining
+        assert pick is not None
+        assert rig.engine.skip() == pick
+        assert rig.engine.get_snapshot().orbit.transit_remaining == remaining
+
+    def test_new_set_while_dwelling_leaves_for_the_next_anchor(self, rig):
+        from albart.core.state import OrbitAnchorState, OrbitState
+        rig.engine.update_param("orbit", OrbitState(anchors=(
+            OrbitAnchorState(description="A", track_id="t2"),
+            OrbitAnchorState(description="B", track_id="t27"),
+        ), dwell_start_mono=rig.clock.now))
+        run(rig, 10)
+        assert rig.engine.get_snapshot().orbit.phase.value == "dwell"
+        assert rig.engine.new_set() is not None
+        state = rig.engine.get_snapshot()
+        assert state.orbit.phase.value == "transit" and state.orbit.current_index == 1
+        assert state.set_starts[-1][1] == "ORBIT TRANSIT"
+
+    def test_new_set_in_transit_arrives_at_the_anchor_ahead(self, rig):
+        from albart.core.state import OrbitAnchorState, OrbitState
+        rig.engine.update_param("orbit", OrbitState(anchors=(
+            OrbitAnchorState(description="A", track_id="t2"),
+            OrbitAnchorState(description="B", track_id="t27"),
+        ), dwell_start_mono=rig.clock.now - 10_000))
+        run(rig, 300)                                 # into the transit
+        assert rig.engine.get_snapshot().orbit.phase.value == "transit"
+        assert rig.engine.new_set() is not None
+        state = rig.engine.get_snapshot()
+        assert state.orbit.phase.value == "dwell" and state.orbit.current_index == 1
+
+    def test_new_set_without_orbit_is_a_labelled_set_change(self, rig):
+        run(rig, 250)                                 # two tracks of history
+        assert rig.engine.new_set() is not None
+        state = rig.engine.get_snapshot()
+        assert state.set_starts[-1] == (state.history[-1], "NEW SET")
+
+    def test_skip_copes_with_a_small_mood_set_like_the_poll_loop_does(self, rig):
+        rig.engine._mood_mask = frozenset({"t1", "t2", "t3"})
+        rig.engine.update_param("mood", MoodState(descriptors=("x",)))
+        plays = [rig.engine.skip() for _ in range(8)]
+        assert None not in plays
+        assert all(p in {"t1", "t2", "t3"} for p in plays[1:])
+
+    def test_failed_skip_keeps_the_pending_pick(self, rig):
+        run(rig, 190)
+        pick = rig.engine.get_snapshot().next_pick
+        assert pick is not None
+        rig.playback.play_ok = False
+        assert rig.engine.skip() is None
+        assert rig.engine.get_snapshot().next_pick == pick
+        rig.playback.play_ok = True
+        run(rig, 30)
+        assert rig.playback.plays == [pick]
+
+    def test_requests_on_a_stopped_engine_return_at_once(self, rig):
+        rig.engine.request_stop()
+        assert rig.engine.skip() is None
+        assert rig.engine._requests == []

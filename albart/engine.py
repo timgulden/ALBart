@@ -44,7 +44,10 @@ from albart.core.navigation import (
     PLAY_LEAD_MS,
     on_activate,
     on_neighbors_found,
+    on_new_set,
+    on_override,
     on_pick_failed,
+    on_skip,
     on_poll_tick,
     on_track_played,
 )
@@ -59,6 +62,18 @@ from albart.utils import DATA_DIR
 logger = logging.getLogger(__name__)
 
 POLL_INTERVAL_SECONDS = 5.0
+# How long a server thread waits for the poll loop to act on its request.
+REQUEST_TIMEOUT_SECONDS = 30.0
+
+
+class _TrackRequest:
+    """A skip / new set / play request waiting for the poll loop."""
+
+    def __init__(self, kind: str, track_id: Optional[str] = None):
+        self.kind = kind
+        self.track_id = track_id
+        self.result: Optional[str] = None      # track started, if any
+        self.done = threading.Event()
 
 OVERRIDE_PATH = DATA_DIR / "dj_override.txt"
 
@@ -101,10 +116,16 @@ class Engine:
             total_tracks=db.get_total_tracks(),
         )
         self._lock = threading.Lock()
-        # Serializes whole read → compute → publish sequences (a tick, a
-        # skip, a new set) so none of them overwrites another's result.
+        # One tick at a time.  The poll loop is the only caller once it is
+        # running; before that (seeding, tests) the caller takes its place.
         self._tick_mutex = threading.RLock()
+        self._loop_thread: Optional[threading.Thread] = None
+        self._wake = threading.Event()          # a request is waiting: tick now
+        self._requests: list[_TrackRequest] = []
+        self._play_prefix = ""                  # log label for a requested play
         self._play_failed = False   # set by _execute_commands when Spotify refuses a play
+        self._started_track: Optional[str] = None   # set when a play succeeds
+        self._in_flight: list[_TrackRequest] = []
         self._stop_event = threading.Event()
         self._rng = np.random.default_rng()
 
@@ -170,239 +191,61 @@ class Engine:
         with self._lock:
             self._state = on_activate(self._state, now, resumed)
 
-    def play(self, track_id: str) -> bool:
-        """Play a specific track now.  Called from server thread.
-
-        Goes through the same override path as a map click, so history,
-        the pending pick and ``dj_active`` are all kept consistent.
-        Returns False if the track could not be started.
-        """
-        from albart.core.navigation import on_override
-        with self._tick_mutex:
-            try:
-                before = self._read_for_update()
-                self._publish(before)
-                now = time.monotonic()
-                result = on_override(before, track_id, now)
-                if result.log_message:
-                    logger.info(result.log_message)
-                self._play_failed = False
-                state = self._execute_commands(result.state, result.commands, None, now)
-                if self._play_failed:
-                    # Nothing changed: a paused DJ stays visibly paused
-                    # rather than active with nothing playing.
-                    return False
-                self._publish(state)
-                return True
-            except Exception:
-                logger.exception("Play failed for %s", track_id)
-                return False
-
     def request_stop(self) -> None:
         """Signal the engine to stop (wakes the loop immediately)."""
         self._stop_event.set()
+        self._wake.set()
         self.update_param("stop_requested", True)
 
     def skip(self) -> Optional[str]:
-        """Immediately pick the next track and play it.  Called from server thread.
+        """Move on to the next track now.  Called from server threads.
 
-        Returns the track_id played, or None on failure.
+        Returns the track_id started, or None if nothing could be started
+        (in which case nothing has changed).
         """
-        with self._tick_mutex:
-            try:
-                return self._skip()
-            except Exception:
-                logger.exception("Skip failed")
-                return None
+        return self._request("skip")
 
     def new_set(self) -> Optional[str]:
-        """Force a long hop — pick and play immediately.  Called from server thread.
+        """Change musical neighbourhood now.  Called from server threads.
 
-        Returns the track_id played, or None on failure.
+        Returns the track_id started, or None if nothing could be started.
         """
-        with self._tick_mutex:
-            try:
-                return self._new_set()
-            except Exception:
-                logger.exception("New set failed")
-                return None
+        return self._request("new_set")
 
-    def _skip(self) -> Optional[str]:
-        state = self._read_for_update()
-        # Queued actions are consumed by the read; publish them now so a
-        # failure below cannot lose them.
-        self._publish(state)
-        if not state.history:
-            return None
+    def play(self, track_id: str) -> bool:
+        """Play a specific track now.  Called from server threads.
 
-        # Asking the DJ for a track puts it back in control; otherwise a
-        # paused DJ plays this one track and then stalls in silence.
-        state = state.model_copy(update={"dj_active": True})
-        if state.next_pick is not None:
-            # The pending pick is replaced: it gives back the orbit step
-            # or set change it had claimed.
-            state = on_pick_failed(state).model_copy(update={
-                "next_pick": None, "monitored_track": None,
-            })
+        Same path as a map click.  Returns False if the track could not be
+        started (in which case nothing has changed).
+        """
+        return self._request("play", track_id) is not None
 
-        now = time.monotonic()
-        last_tid = state.history[-1]
+    def _request(self, kind: str, track_id: Optional[str] = None) -> Optional[str]:
+        """Hand a track request to the poll loop and wait for its outcome.
 
-        # In orbit transit, skip should play the already-queued next_pick
-        # if one exists (the engine eagerly picks in orbit mode). This avoids
-        # double-consuming transit steps.
-        if state.orbit is not None and state.orbit.phase.value == "transit" and state.next_pick:
-            next_tid = state.next_pick
-            state = state.model_copy(update={
-                "next_pick": None,
-                "monitored_track": None,
-            })
-            success = self._playback.play_track(next_tid)
-            if not success:
-                return None
-            result = on_track_played(state, next_tid, now)
-            state = result.state
-            state = self._execute_commands(state, result.commands, None, now)
-            state = self._check_orbit_arrival(state, next_tid, now)
-            self._publish(state)
-            track = self._db.get_track(next_tid)
-            name = f"{track.title} — {track.artist}" if track else next_tid
-            logger.info("▶  SKIP → %s  [played: %d / %d]", name, len(state.played), state.total_tracks)
-            return next_tid
-
-        # Pick a new track
-        anchor_ids = frozenset(
-            a.track_id for a in state.orbit.anchors
-        ) if state.orbit else frozenset()
-        mood_ids = self._mood_mask if state.mood.descriptors else None
-
-        if state.orbit is not None and state.orbit.phase.value == "dwell":
-            # Orbit dwell: 25D neighbor around anchor (exclude anchor tracks)
-            anchor_tid = state.orbit.anchors[state.orbit.current_index].track_id
-            target = self._db.get_embedding_25d(anchor_tid)
-            if target is not None:
-                exclude = state.played | anchor_ids
-                candidates = self._db.find_neighbors_25d(
-                    target, 100, exclude, mood_ids,
-                )
-            else:
-                candidates = []
+        The poll loop is the only writer of DJ state: request threads never
+        run navigation logic themselves.  The loop is woken at once, so the
+        wait is normally well under a second.
+        """
+        request = _TrackRequest(kind, track_id)
+        with self._action_lock:
+            self._requests.append(request)
+        loop = self._loop_thread
+        if loop is not None and loop.is_alive() and loop is not threading.current_thread():
+            self._wake.set()
+            if not request.done.wait(REQUEST_TIMEOUT_SECONDS):
+                with self._action_lock:
+                    if request in self._requests:
+                        self._requests.remove(request)
+                logger.warning("%s request timed out waiting for the poll loop", kind)
         else:
-            # Normal hop: 25D neighbor from current track
-            target = self._db.get_embedding_25d(last_tid)
-            if target is not None:
-                candidates = self._db.find_neighbors_25d(
-                    target, 100, state.played,
-                    self._mood_mask,
-                )
-            else:
-                candidates = []
-
-        if not candidates:
-            return None
-
-        track_artists = self._db.get_artists_for_tracks([c[0] for c in candidates])
-        result = on_neighbors_found(
-            state, candidates, track_artists, "normal", now, self._rng,
-        )
-        next_tid = result.state.next_pick
-        if next_tid is None:
-            return None
-
-        # Play immediately
-        success = self._playback.play_track(next_tid)
-        if not success:
-            return None
-
-        state, _ = self._record_play(result.state, next_tid, now, None, "SKIP → ")
-        self._publish(state)
-        return next_tid
-
-    def _new_set(self) -> Optional[str]:
-        state = self._read_for_update()
-        self._publish(state)
-        if not state.history:
-            return None
-
-        # Asking the DJ for a track puts it back in control; otherwise a
-        # paused DJ plays this one track and then stalls in silence.
-        state = state.model_copy(update={"dj_active": True})
-        if state.next_pick is not None:
-            # The pending pick is replaced: it gives back the orbit step
-            # or set change it had claimed.
-            state = on_pick_failed(state).model_copy(update={
-                "next_pick": None, "monitored_track": None,
-            })
-
-        now = time.monotonic()
-
-        # For orbit mode with force_transit, start transit then pick
-        if state.orbit is not None:
-            from albart.core.orbit_logic import start_transit
-            last_tid = state.history[-1]
-            next_anchor_idx = (state.orbit.current_index + 1) % len(state.orbit.anchors)
-            anchor_tid = state.orbit.anchors[next_anchor_idx].track_id
-            initial_dist = self._db.compute_initial_transit_distance(last_tid, anchor_tid)
-            orbit = start_transit(state.orbit, initial_distance=initial_dist, start_tid=last_tid)
-            state = state.model_copy(update={
-                "orbit": orbit,
-                "pending_hop_type": "ORBIT TRANSIT",
-            })
-            target = self._db.compute_transit_target(last_tid, anchor_tid, 0.1)
-            if target is not None:
-                candidates = self._db.find_neighbors_25d(
-                    target, 100, state.played,
-                    self._mood_mask,
-                )
-            else:
-                candidates = []
-        elif len(state.history) >= 2:
-            # Long hop: extrapolate trajectory in 25D
-            target = self._db.compute_long_hop_target(
-                state.history[-2], state.history[-1],
-                state.hop_multiplier, self._rng,
-            )
-            state = state.model_copy(update={
-                "pending_hop_type": "NEW SET",
-                "last_hop_time": now,
-            })
-            if target is not None:
-                candidates = self._db.find_neighbors_25d(
-                    target, 20, state.played,
-                    self._mood_mask,
-                )
-            else:
-                candidates = []
-        else:
-            # Not enough history for long hop — do a normal hop
-            target = self._db.get_embedding_25d(state.history[-1])
-            state = state.model_copy(update={"pending_hop_type": "NEW SET"})
-            if target is not None:
-                candidates = self._db.find_neighbors_25d(
-                    target, 100, state.played,
-                    self._mood_mask,
-                )
-            else:
-                candidates = []
-
-        if not candidates:
-            return None
-
-        track_artists = self._db.get_artists_for_tracks([c[0] for c in candidates])
-        result = on_neighbors_found(
-            state, candidates, track_artists, "NEW SET", now, self._rng,
-        )
-        next_tid = result.state.next_pick
-        if next_tid is None:
-            return None
-
-        success = self._playback.play_track(next_tid)
-        if not success:
-            return None
-
-        state, _ = self._record_play(result.state, next_tid, now, None, "NEW SET → ")
-        self._publish(state)
-        return next_tid
+            # No loop is running (tests, a session not started yet): the
+            # caller is the only thread there is, so it takes the loop's turn.
+            self.tick()
+            with self._action_lock:
+                if request in self._requests:      # engine stopped: not handled
+                    self._requests.remove(request)
+        return request.result
 
     @property
     def db(self) -> DatabaseClient:
@@ -443,8 +286,11 @@ class Engine:
             self._publish(state)
 
         try:
+            self._loop_thread = threading.current_thread()
             while not self._stop_event.is_set():
-                if self._stop_event.wait(self._seconds_until_next_tick()):
+                self._wake.wait(self._seconds_until_next_tick())
+                self._wake.clear()
+                if self._stop_event.is_set():
                     break
                 self.tick()
         except KeyboardInterrupt:
@@ -488,10 +334,19 @@ class Engine:
                 if state.stop_requested:
                     return
                 self._target_embeddings.clear()
+                live_emb, _ = self._udp.get_latest()
+
+                # Requests from the UI (skip, new set, play) come first and
+                # take the whole tick: the poll that follows a moment later
+                # would still describe the track being replaced.
+                requests = self._take_requests()
+                if requests:
+                    for request in requests:
+                        state = self._handle_request(state, request, live_emb)
+                    return
 
                 # Gather external inputs
                 playback = self._playback.poll_playback()
-                live_emb, _ = self._udp.get_latest()
                 override = self._check_override(state)
                 now = time.monotonic()
 
@@ -535,17 +390,60 @@ class Engine:
                 logger.exception("Engine tick failed — continuing")
             finally:
                 self._publish(state)
+                self._finish_requests()
 
-    def _read_for_update(self) -> DJState:
-        """Current state with everything queued by server threads applied.
+    def _take_requests(self) -> list:
+        with self._action_lock:
+            requests, self._requests = self._requests, []
+        self._in_flight = requests
+        return requests
 
-        Start any read → compute → publish sequence from this, so an
-        earlier queued update (e.g. a pause) cannot be re-applied on top
-        of a later decision (e.g. the skip that reactivates the DJ).
+    def _finish_requests(self) -> None:
+        """Release the server threads waiting on this tick's requests —
+        after the state is published, so they read the outcome."""
+        for request in self._in_flight:
+            request.done.set()
+        self._in_flight = []
+
+    def _handle_request(
+        self,
+        state: DJState,
+        request: _TrackRequest,
+        live_emb: Optional[np.ndarray],
+    ) -> DJState:
+        """Run one skip / new set / play request through the pick path.
+
+        A request that starts no track changes nothing: the state from
+        before it is kept, so a paused DJ stays visibly paused and a pick
+        that was pending is still pending.
         """
-        with self._lock:
-            state = self._state
-        return self._apply_queued(state)
+        now = time.monotonic()
+        if request.kind == "skip":
+            result, prefix = on_skip(state, now), "SKIP → "
+        elif request.kind == "new_set":
+            result, prefix = on_new_set(state, now), "NEW SET → "
+        else:
+            result, prefix = on_override(state, request.track_id, now), ""
+        if result.log_message:
+            logger.info(result.log_message)
+        if request.kind == "play" and not result.commands:
+            request.result = request.track_id       # already playing
+            return result.state
+
+        self._started_track = None
+        self._play_prefix = prefix
+        try:
+            new_state = self._execute_commands(result.state, result.commands, live_emb, now)
+        except Exception:
+            logger.exception("%s request failed", request.kind)
+            new_state = state
+        finally:
+            self._play_prefix = ""
+        if self._started_track is None:
+            logger.warning("%s request could not start a track — nothing changed", request.kind)
+            return state
+        request.result = self._started_track
+        return new_state
 
     def _publish(self, state: DJState) -> None:
         """Publish a newly computed state.
@@ -681,7 +579,9 @@ class Engine:
                     logger.info("Play of %s dropped — the DJ was paused or stopped meanwhile", cmd.track_id)
                     continue
                 if self._playback.play_track(cmd.track_id):
-                    state, _ = self._record_play(state, cmd.track_id, now, live_emb)
+                    self._started_track = cmd.track_id
+                    state, _ = self._record_play(
+                        state, cmd.track_id, now, live_emb, self._play_prefix)
                 else:
                     self._play_failed = True
                     if state.next_pick is None:
@@ -905,7 +805,8 @@ class Engine:
             cmd.hop_multiplier, self._rng,
         )
         if target is None:
-            return state
+            logger.warning("Long-hop target could not be computed — set change not made")
+            return on_pick_failed(state)
 
         self._target_embeddings[cmd.result_key] = target
 
