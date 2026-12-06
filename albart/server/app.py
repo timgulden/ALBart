@@ -14,6 +14,7 @@ import logging
 import os
 import subprocess
 import sys
+import atexit
 import threading
 import time
 from typing import Optional
@@ -34,7 +35,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from albart.core.mood import clear_mood, parse_mood_descriptors, update_mood
-from albart.core.navigation import on_override
 from albart.core.orbit_logic import (
     find_track,
     get_progress,
@@ -91,9 +91,12 @@ def _get_norm_target() -> float:
     return float(config.get("pipeline", {}).get("norm_target", 0.12))
 
 app = FastAPI(title="ALBart DJ", version="2.0")
+# The API has no authentication, so only pages served from this machine may
+# call it.  With a wildcard, any web page open in a browser here could drive
+# the DJ, start processes and spend Anthropic credit.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -129,8 +132,27 @@ def _track_info(db: DatabaseClient, tid: str, set_starts: tuple = ()) -> TrackIn
 def _run_engine(engine: Engine, seed: Optional[str]) -> None:
     try:
         engine.run(seed_track_id=seed)
-    except Exception as e:
-        logger.error("Engine loop error: %s", e)
+    except Exception:
+        logger.exception("Engine loop ended with an error")
+
+
+def _engine_alive() -> bool:
+    return (
+        _engine is not None
+        and _engine_thread is not None
+        and _engine_thread.is_alive()
+    )
+
+
+# One model ID for every Claude call in the server.
+CLAUDE_MODEL = "claude-sonnet-4-6"
+
+
+def _claude_client():
+    """Anthropic client with a bounded wait (the default is 10 minutes
+    per attempt), so a stuck request cannot hang a UI action for long."""
+    import anthropic
+    return anthropic.Anthropic(timeout=60.0, max_retries=1)
 
 
 # ── Status ───────────────────────────────────────────────────────────
@@ -153,12 +175,14 @@ def get_status() -> StatusResponse:
 
     history = [_track_info(db, tid, state.set_starts) for tid in reversed(state.history)]
 
-    # Progress from cached snapshot
-    elapsed = time.monotonic() - state.playback.snapshot_time
-    progress_ms = min(
-        state.playback.progress_ms + int(elapsed * 1000),
-        state.playback.duration_ms,
-    )
+    # Progress from cached snapshot — only advances while actually playing
+    progress_ms = state.playback.progress_ms
+    if state.playback.is_playing:
+        elapsed = time.monotonic() - state.playback.snapshot_time
+        progress_ms = min(
+            progress_ms + int(elapsed * 1000),
+            state.playback.duration_ms,
+        )
 
     # Orbit
     orbit_anchors: list[OrbitAnchorInfo] = []
@@ -192,7 +216,11 @@ def get_status() -> StatusResponse:
         orbit_progress = OrbitProgress(**prog)
 
     return StatusResponse(
-        playing=_engine is not None and _engine_thread is not None and _engine_thread.is_alive(),
+        playing=_engine_alive(),
+        engine_alive=_engine_alive(),
+        spotify_playing=(
+            state.playback.is_playing and state.playback.current_track_id is not None
+        ),
         current_track=current,
         progress_ms=progress_ms,
         duration_ms=state.playback.duration_ms,
@@ -264,7 +292,7 @@ def start_session(req: StartRequest) -> dict:
                     seed = results[0].track_id
                 else:
                     # Fuzzy match (handles "Artist — Title" descriptions)
-                    all_tracks = db.get_all_tracks()
+                    all_tracks = db.get_all_tracks(navigable_only=True)
                     seed = find_track(req.seed, all_tracks, set())
 
         _engine_thread = threading.Thread(
@@ -281,7 +309,9 @@ def pause_session() -> dict:
     if _engine is None:
         return {"error": "No active session"}
     _engine.update_param("dj_active", False)
-    _engine.playback.pause()
+    if not _engine.playback.pause():
+        logger.warning("DJ paused, but Spotify did not accept the pause")
+        return {"status": "paused", "warning": "Spotify did not pause — it will stop after this track"}
     logger.info("DJ paused")
     return {"status": "paused"}
 
@@ -291,8 +321,13 @@ def resume_session() -> dict:
     """Resume playback and re-activate the DJ."""
     if _engine is None:
         return {"error": "No active session"}
-    _engine.playback.resume()
-    _engine.update_param("dj_active", True)
+    resumed = _engine.playback.resume()
+    # activate() also arms recovery: if nothing is playing (the device
+    # slept during the pause), the engine starts a track itself.
+    _engine.activate()
+    if not resumed:
+        logger.warning("DJ resumed, but Spotify did not resume — the DJ will start a track")
+        return {"status": "resumed", "warning": "Spotify did not resume; the DJ will start the next track when a device is available"}
     logger.info("DJ resumed")
     return {"status": "resumed"}
 
@@ -376,8 +411,14 @@ def set_dj_active(req: dict) -> dict:
     """Toggle DJ Control (active) vs Spotify Control (passive)."""
     if _engine is None:
         return {"error": "No active session"}
-    active = bool(req.get("dj_active", True))
-    _engine.update_param("dj_active", active)
+    value = req.get("dj_active", True)
+    if isinstance(value, str):
+        value = value.strip().lower() not in ("false", "0", "no", "off", "")
+    active = bool(value)
+    if active:
+        _engine.activate()
+    else:
+        _engine.update_param("dj_active", False)
     label = "DJ Control" if active else "Spotify Control"
     logger.info("Switched to %s", label)
     return {"dj_active": active}
@@ -399,7 +440,7 @@ def interpret_mood(req: MoodUpdate) -> dict:
     clusters_path = DATA_DIR / "clusters.json"
 
     try:
-        client = anthropic.Anthropic()
+        client = _claude_client()
 
         if clusters_path.exists():
             data = json.loads(clusters_path.read_text())
@@ -408,7 +449,7 @@ def interpret_mood(req: MoodUpdate) -> dict:
             labels_text = "\n".join(f"{i}: {label}" for i, label in enumerate(labels))
 
             response = client.messages.create(
-                model="claude-sonnet-4-6",
+                model=CLAUDE_MODEL,
                 max_tokens=1024,
                 system="You are a JSON API. Return only valid JSON, no commentary.",
                 messages=[{
@@ -444,7 +485,7 @@ def interpret_mood(req: MoodUpdate) -> dict:
         else:
             # Fallback: legacy CLAP-style descriptor generation
             response = client.messages.create(
-                model="claude-sonnet-4-6",
+                model=CLAUDE_MODEL,
                 max_tokens=1024,
                 messages=[{
                     "role": "user",
@@ -467,6 +508,7 @@ def interpret_mood(req: MoodUpdate) -> dict:
             return {"descriptors": lines, "mood": req.mood}
 
     except Exception as e:
+        logger.exception("Mood interpretation failed")
         return {"error": str(e)}
 
 
@@ -527,16 +569,10 @@ def skip_track() -> dict:
 def play_now(track_id: str) -> dict:
     if _engine is None:
         return {"error": "No active session"}
-    emb = _engine.db.get_embedding_512(track_id)
-    if emb is None:
+    if _engine.db.get_embedding_25d(track_id) is None:
         return {"error": "Track not in library"}
-
-    def _override(state: DJState) -> DJState:
-        result = on_override(state, track_id, time.monotonic())
-        return result.state
-
-    _engine.enqueue_action(_override)
-    _engine.playback.play_track(track_id)
+    if not _engine.play(track_id):
+        return {"error": "Spotify could not start the track (no active device?)"}
     track = _engine.db.get_track(track_id)
     name = f"{track.title} — {track.artist}" if track else track_id
     return {"status": "playing", "track": name}
@@ -546,9 +582,10 @@ def play_now(track_id: str) -> dict:
 def queue_next(track_id: str) -> dict:
     if _engine is None:
         return {"error": "No active session"}
-    emb = _engine.db.get_embedding_512(track_id)
-    if emb is None:
+    if _engine.db.get_embedding_25d(track_id) is None:
         return {"error": "Track not in library"}
+    if not _engine.get_snapshot().dj_active:
+        return {"error": "The DJ is paused — press Resume first, or use Now"}
 
     def _queue(state: DJState) -> DJState:
         return state.model_copy(update={
@@ -616,7 +653,7 @@ def interpret_orbit(req: OrbitRequest) -> dict:
     import random
 
     db = _engine.db
-    all_tracks = db.get_all_tracks()
+    all_tracks = db.get_all_tracks(navigable_only=True)
 
     # Sample up to 5000 tracks to keep the LLM context manageable
     # as the library grows. A random 5000 is always enough to find
@@ -635,9 +672,9 @@ def interpret_orbit(req: OrbitRequest) -> dict:
     library_text = "\n".join(lib_lines)
 
     try:
-        client = anthropic.Anthropic()
+        client = _claude_client()
         response = client.messages.create(
-            model="claude-sonnet-4-6",
+            model=CLAUDE_MODEL,
             max_tokens=1024,
             system="You are a JSON API. Return only valid JSON, no commentary.",
             messages=[{
@@ -688,7 +725,7 @@ def interpret_orbit(req: OrbitRequest) -> dict:
         anchors_text = ", ".join(lines[:5])
         try:
             artist_resp = client.messages.create(
-                model="claude-sonnet-4-6",
+                model=CLAUDE_MODEL,
                 max_tokens=4,
                 system="Answer only Yes or No.",
                 messages=[{
@@ -715,6 +752,7 @@ def interpret_orbit(req: OrbitRequest) -> dict:
             "allow_same_artist": allow_same_artist,
         }
     except Exception as e:
+        logger.exception("Orbit interpretation failed")
         return {"error": str(e)}
 
 
@@ -731,7 +769,7 @@ def apply_orbit(req: OrbitDescriptorsUpdate) -> dict:
             return {"error": "No anchor descriptions provided"}
 
         # Match descriptions to tracks using pure logic
-        all_tracks = db.get_all_tracks()
+        all_tracks = db.get_all_tracks(navigable_only=True)
         used_ids: set[str] = set()
         anchors: list[OrbitAnchorState] = []
 
@@ -778,7 +816,16 @@ def clear_orbit() -> dict:
         return {"error": "No active session"}
 
     def _clear(state: DJState) -> DJState:
-        return state.model_copy(update={"orbit": None})
+        # Drop the orbit's pending pick and labels with it, so the next
+        # ordinary track is not labelled as an orbit step.
+        return state.model_copy(update={
+            "orbit": None,
+            "next_pick": None,
+            "monitored_track": None,
+            "pending_hop_type": None,
+            "orbit_picked": False,
+            "last_hop_time": time.monotonic(),
+        })
 
     _engine.enqueue_action(_clear)
     return {"status": "orbit cleared"}
@@ -800,46 +847,85 @@ def get_system_status() -> SystemStatus:
     )
 
 
+_proc_lock = threading.Lock()
+
+
+def _stop_proc(proc: Optional[subprocess.Popen]) -> None:
+    """Terminate a child process, killing it if it does not exit."""
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        logger.warning("Process %d ignored terminate — killing it", proc.pid)
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def _stop_children() -> None:
+    """Stop MapView and the listener.  Without this they outlive the
+    server: an orphaned MapView keeps its window and UDP port and can
+    still send map clicks to the next DJ session."""
+    global _mapview_proc, _listener_proc
+    with _proc_lock:
+        for proc in (_mapview_proc, _listener_proc):
+            try:
+                _stop_proc(proc)
+            except Exception as e:
+                logger.warning("Could not stop child process: %s", e)
+        _mapview_proc = None
+        _listener_proc = None
+
+
+atexit.register(_stop_children)
+
+
 @app.post("/api/mapview/start")
 def start_mapview() -> dict:
     global _mapview_proc
-    if _mapview_proc and _mapview_proc.poll() is None:
-        return {"status": "already running", "pid": _mapview_proc.pid}
-    _mapview_proc = subprocess.Popen(
-        [sys.executable, "-m", "albart.mapview", "--view", "neighborhood"],
-    )
-    return {"status": "started", "pid": _mapview_proc.pid}
+    with _proc_lock:
+        if _mapview_proc and _mapview_proc.poll() is None:
+            return {"status": "already running", "pid": _mapview_proc.pid}
+        _mapview_proc = subprocess.Popen(
+            [sys.executable, "-m", "albart.mapview", "--view", "neighborhood"],
+        )
+        return {"status": "started", "pid": _mapview_proc.pid}
 
 
 @app.post("/api/mapview/stop")
 def stop_mapview() -> dict:
     global _mapview_proc
-    if _mapview_proc and _mapview_proc.poll() is None:
-        _mapview_proc.terminate()
-        _mapview_proc.wait(timeout=5)
-    _mapview_proc = None
+    with _proc_lock:
+        _stop_proc(_mapview_proc)
+        _mapview_proc = None
     return {"status": "stopped"}
 
 
 @app.post("/api/listener/start")
 def start_listener() -> dict:
     global _listener_proc
-    if _listener_proc and _listener_proc.poll() is None:
-        return {"status": "already running", "pid": _listener_proc.pid}
-    _listener_proc = subprocess.Popen(
-        [sys.executable, "-m", "albart.listener"],
-    )
-    return {"status": "started", "pid": _listener_proc.pid}
+    with _proc_lock:
+        if _listener_proc and _listener_proc.poll() is None:
+            return {"status": "already running", "pid": _listener_proc.pid}
+        _listener_proc = subprocess.Popen(
+            [sys.executable, "-m", "albart.listener"],
+        )
+        return {"status": "started", "pid": _listener_proc.pid}
 
 
 @app.post("/api/listener/stop")
 def stop_listener() -> dict:
     global _listener_proc
-    if _listener_proc and _listener_proc.poll() is None:
-        _listener_proc.terminate()
-        _listener_proc.wait(timeout=5)
-    _listener_proc = None
+    with _proc_lock:
+        _stop_proc(_listener_proc)
+        _listener_proc = None
     return {"status": "stopped"}
+
+
+@app.on_event("shutdown")
+def _on_shutdown():
+    _stop_children()
 
 
 # ── Auto-start ───────────────────────────────────────────────────────

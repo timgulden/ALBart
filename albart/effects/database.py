@@ -276,11 +276,17 @@ class DatabaseClient:
                     album=row["album"],
                 )
 
-    def get_all_tracks(self) -> List[dict]:
-        """Return all tracks as dicts (for orbit matching, etc.)."""
+    def get_all_tracks(self, navigable_only: bool = False) -> List[dict]:
+        """Return all tracks as dicts (for orbit matching, etc.).
+
+        ``navigable_only`` leaves out tracks without a 25D embedding: the
+        DJ can neither navigate to them nor from them, so they must not
+        become orbit anchors or seeds.
+        """
+        where = " WHERE umap_25d IS NOT NULL" if navigable_only else ""
         with self._conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
-                cur.execute("SELECT track_id, title, artist, album FROM tracks")
+                cur.execute("SELECT track_id, title, artist, album FROM tracks" + where)
                 return [dict(row) for row in cur.fetchall()]
 
     def get_track_artist(self, track_id: str) -> Optional[str]:

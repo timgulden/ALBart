@@ -94,7 +94,9 @@ class OrbitProgress(BaseModel):
 
 
 class StatusResponse(BaseModel):
-    playing: bool
+    playing: bool                  # a DJ session exists and its engine is running
+    engine_alive: bool = False     # same as ``playing``; explicit name for the UI
+    spotify_playing: bool = False  # Spotify is actually playing right now
     current_track: Optional[TrackInfo] = None
     progress_ms: int = 0
     duration_ms: int = 0
