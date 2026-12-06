@@ -150,6 +150,10 @@ class Engine:
         if not state.history:
             return None
 
+        # Asking the DJ for a track puts it back in control; otherwise a
+        # paused DJ plays this one track and then stalls in silence.
+        state = state.model_copy(update={"dj_active": True})
+
         now = time.monotonic()
         last_tid = state.history[-1]
 
@@ -242,6 +246,10 @@ class Engine:
             state = self._state
         if not state.history:
             return None
+
+        # Asking the DJ for a track puts it back in control; otherwise a
+        # paused DJ plays this one track and then stalls in silence.
+        state = state.model_copy(update={"dj_active": True})
 
         now = time.monotonic()
 
