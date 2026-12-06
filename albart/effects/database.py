@@ -118,8 +118,15 @@ CREATE INDEX IF NOT EXISTS idx_tracks_embedding_status
     ON tracks (embedding_status);
 """
 
-# Set HNSW search accuracy at session level
-SET_EF_SEARCH = "SET hnsw.ef_search = 100;"
+# HNSW session settings.
+#
+# An HNSW index scan returns at most ``ef_search`` rows and the WHERE
+# filters (already-played tracks, the mood mask) are applied afterwards.
+# Without iterative scan, excluding the ~100 nearest tracks or filtering to
+# a mood region away from the target therefore yields too few rows — or
+# none at all — however large the LIMIT.  ``strict_order`` (pgvector ≥ 0.8)
+# keeps scanning until the LIMIT is met, in exact distance order.
+SET_EF_SEARCH = "SET hnsw.ef_search = 100; SET hnsw.iterative_scan = strict_order;"
 
 
 # ---------------------------------------------------------------------------
@@ -146,10 +153,14 @@ class DatabaseClient:
             yield conn
             conn.commit()
         except Exception:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except Exception:
+                pass  # connection already dead; keep the original error
             raise
         finally:
-            p.putconn(conn)
+            # A dead connection is discarded by the pool rather than reused.
+            p.putconn(conn, close=bool(conn.closed))
 
     # ── Schema management ────────────────────────────────────────────
 
@@ -293,6 +304,17 @@ class DatabaseClient:
                     (list(track_ids),),
                 )
                 return {row[0]: row[1] or "" for row in cur.fetchall()}
+
+    def random_track_id(self) -> Optional[str]:
+        """A random track the DJ can navigate from (has a 25D embedding)."""
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT track_id FROM tracks WHERE umap_25d IS NOT NULL "
+                    "ORDER BY random() LIMIT 1"
+                )
+                row = cur.fetchone()
+                return row[0] if row else None
 
     def get_total_tracks(self) -> int:
         with self._conn() as conn:
