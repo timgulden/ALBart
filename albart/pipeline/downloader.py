@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import requests
@@ -22,6 +23,14 @@ def ensure_dirs() -> None:
     ART_ORIGINAL_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _write_atomic(dest: Path, content: bytes) -> None:
+    """Write via a temp file so an interrupted download never leaves a
+    truncated file that later runs would trust because it exists."""
+    tmp = dest.with_name(dest.name + ".part")
+    tmp.write_bytes(content)
+    os.replace(tmp, dest)
+
+
 def download_preview(track_id: str, url: str) -> Path | None:
     """
     Download audio preview for track_id. Extension is inferred from the URL
@@ -37,7 +46,7 @@ def download_preview(track_id: str, url: str) -> Path | None:
     try:
         resp = requests.get(url, timeout=TIMEOUT_SECONDS)
         resp.raise_for_status()
-        dest.write_bytes(resp.content)
+        _write_atomic(dest, resp.content)
         logger.debug("Downloaded preview: %s", dest.name)
         return dest.relative_to(DATA_DIR)
     except requests.RequestException as e:
@@ -58,7 +67,7 @@ def download_art(track_id: str, url: str) -> Path | None:
     try:
         resp = requests.get(url, timeout=TIMEOUT_SECONDS)
         resp.raise_for_status()
-        dest.write_bytes(resp.content)
+        _write_atomic(dest, resp.content)
         logger.debug("Downloaded art: %s", dest.name)
         return dest.relative_to(DATA_DIR)
     except requests.RequestException as e:

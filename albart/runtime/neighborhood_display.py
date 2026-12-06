@@ -15,6 +15,7 @@ Hybrid projection:
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Optional
 
@@ -1014,7 +1015,10 @@ class NeighborhoodDisplay:
             return
         override_path = DATA_DIR / "dj_override.txt"
         try:
-            override_path.write_text(self._hover_track_id)
+            # Atomic: the DJ polls this file and must never read it half-written.
+            tmp_path = override_path.with_name(override_path.name + ".tmp")
+            tmp_path.write_text(self._hover_track_id)
+            os.replace(tmp_path, override_path)
             row = self._db_rows.get(self._hover_track_id)
             name = (f"{row['title']} — {row['artist']}"
                     if row else self._hover_track_id)

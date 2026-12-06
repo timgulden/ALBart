@@ -16,13 +16,17 @@ PAGE_SIZE = 50
 
 def get_client() -> spotipy.Spotify:
     """Return an authenticated Spotify client using env var credentials."""
+    # Own token cache: this scope differs from the DJ's, and sharing the
+    # DJ's ``.cache`` would replace its token with one that cannot control
+    # playback — while the DJ is running.
     auth = SpotifyOAuth(
         client_id=os.environ["SPOTIPY_CLIENT_ID"],
         client_secret=os.environ["SPOTIPY_CLIENT_SECRET"],
         redirect_uri=os.environ.get(
-            "SPOTIPY_REDIRECT_URI", "http://localhost:8888/callback"
+            "SPOTIPY_REDIRECT_URI", "http://127.0.0.1:8888/callback"
         ),
         scope=SCOPE,
+        cache_path=".cache-pipeline",
     )
     return spotipy.Spotify(auth_manager=auth)
 

@@ -153,6 +153,7 @@ def main() -> None:
     fps = float(rt.get("display_fps", 30))
     frame_duration = 1.0 / fps
 
+    consecutive_failures = 0
     try:
         while True:
             t0 = time.monotonic()
@@ -169,16 +170,29 @@ def main() -> None:
                     logger.warning("UDP receive error: %s", e)
                     break
 
-            if latest is not None:
-                raw_emb = latest["raw"]
-                top1 = latest.get("top1")
-                d_min_raw = latest.get("d_min_raw", 0.0)
-                title = latest.get("title")
-                artist = latest.get("artist")
-                display.update(raw_emb, top1, d_min_raw,
-                               title=title, artist=artist)
+            # One bad packet, database blip or draw error must not end the
+            # display; only a persistent failure does.
+            try:
+                if isinstance(latest, dict) and latest.get("raw") is not None:
+                    raw_emb = latest["raw"]
+                    top1 = latest.get("top1")
+                    d_min_raw = latest.get("d_min_raw", 0.0)
+                    title = latest.get("title")
+                    artist = latest.get("artist")
+                    display.update(raw_emb, top1, d_min_raw,
+                                   title=title, artist=artist)
 
-            display.render(frame_duration)
+                display.render(frame_duration)
+                consecutive_failures = 0
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception:
+                consecutive_failures += 1
+                if consecutive_failures == 1 or consecutive_failures % 300 == 0:
+                    logger.exception("Map frame failed (%d in a row)", consecutive_failures)
+                if consecutive_failures >= 900:
+                    logger.error("Map display keeps failing — giving up")
+                    break
 
             sleep = frame_duration - (time.monotonic() - t0)
             if sleep > 0:

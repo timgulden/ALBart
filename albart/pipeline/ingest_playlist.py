@@ -48,7 +48,7 @@ def _get_client() -> spotipy.Spotify:
             client_id=os.environ["SPOTIPY_CLIENT_ID"],
             client_secret=os.environ["SPOTIPY_CLIENT_SECRET"],
             redirect_uri=os.environ.get(
-                "SPOTIPY_REDIRECT_URI", "http://localhost:8888/callback"
+                "SPOTIPY_REDIRECT_URI", "http://127.0.0.1:8888/callback"
             ),
             scope="user-read-playback-state,user-modify-playback-state",
         ),
