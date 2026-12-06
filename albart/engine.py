@@ -517,6 +517,17 @@ class Engine:
 
     def _adopt(self, state: DJState, track_id: str, now: float) -> DJState:
         """Take a track Spotify already has as the current position."""
+        if self._db.get_embedding_25d(track_id) is None:
+            # After a restart no relink aliases are known: the playing ID
+            # may be another release of a library track.
+            sp = getattr(self._playback, "sp", None)
+            if sp is not None:
+                from albart.effects.ingest import find_library_twin
+                twin = find_library_twin(track_id, sp, self._db)
+                if twin:
+                    if hasattr(self._playback, "add_alias"):
+                        self._playback.add_alias(track_id, twin)
+                    track_id = twin
         if self._db.get_embedding_25d(track_id) is not None:
             logger.info("Continuing from: %s", track_id)
         else:
@@ -958,7 +969,12 @@ class Engine:
 
     def _ingest_worker(self, track_id: str, sp):
         """Runs on the ingestion thread: load the model if needed, ingest."""
-        from albart.effects.ingest import ingest_track
+        from albart.effects.ingest import IngestResult, find_library_twin, ingest_track
+        # Cheap check first: no need to load the model for a track the
+        # library already has under another ID.
+        twin = find_library_twin(track_id, sp, self._db)
+        if twin:
+            return IngestResult(True, alias_of=twin)
         clap_model, clap_processor, clap_device = self._get_clap_model()
         return ingest_track(
             track_id, sp, self._db, self._projector,
@@ -1011,6 +1027,12 @@ class Engine:
                         self._playback.add_alias(tid, alias_of)
                     self._ingest_failed.add(tid)     # nothing to ingest, ever
                     logger.info("%s is the library's %s — using that", tid, alias_of)
+                    # The position is known after all: navigate from it now
+                    # rather than after the next poll.
+                    state = state.model_copy(update={
+                        "history": tuple(alias_of if t == tid else t for t in state.history),
+                        "played": (state.played - {tid}) | {alias_of},
+                    })
                 elif success and self._db.get_embedding_25d(tid) is not None:
                     logger.info("Ingestion complete: %s", tid)
                     state = state.model_copy(update={

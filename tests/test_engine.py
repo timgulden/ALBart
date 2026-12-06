@@ -514,3 +514,44 @@ class TestRequestsRunOnThePollLoop:
         rig.engine.request_stop()
         assert rig.engine.skip() is None
         assert rig.engine._requests == []
+
+
+class TestRelinkedTrackAtStartup:
+    """Spotify is playing another release ("Y") of the library's t7."""
+
+    def _rig(self, monkeypatch, tmp_path):
+        from albart.effects import ingest
+        rig = fresh_engine(monkeypatch, tmp_path)
+        rig.playback.sp = object()
+        rig.aliases = {}
+        rig.playback.add_alias = lambda reported, library: rig.aliases.update({reported: library})
+        monkeypatch.setattr(ingest, "find_library_twin",
+                            lambda tid, sp, db, item=None: "t7" if tid == "Y" else None)
+        rig.playback.play_track("Y")
+        rig.playback.plays.clear()
+        return rig
+
+    def test_start_navigates_from_the_library_track_at_once(self, monkeypatch, tmp_path):
+        rig = self._rig(monkeypatch, tmp_path)
+        rig.engine._publish(rig.engine._seed(rig.engine.get_snapshot(), None, autoplay=False))
+        state = rig.engine.get_snapshot()
+        assert state.history == ("t7",) and rig.aliases == {"Y": "t7"}
+        assert state.ingesting_tracks == frozenset()
+        # An immediate skip is a neighbour of t7, not a random track.
+        started = rig.engine.skip()
+        assert started is not None and abs(int(started[1:]) - 7) <= 5
+
+    def test_alias_found_by_the_ingest_worker_fixes_the_position(self, monkeypatch, tmp_path):
+        from albart.effects.ingest import IngestResult
+        from concurrent.futures import Future
+        rig = self._rig(monkeypatch, tmp_path)
+        state = rig.engine.get_snapshot().model_copy(update={
+            "history": ("t3", "Y"), "played": frozenset({"t3", "Y"}),
+            "ingesting_tracks": frozenset({"Y"}),
+        })
+        done = Future()
+        done.set_result(IngestResult(True, alias_of="t7"))
+        rig.engine._ingestion_futures["Y"] = done
+        state = rig.engine._check_ingestion_completions(state)
+        assert state.history == ("t3", "t7") and state.played == frozenset({"t3", "t7"})
+        assert rig.aliases == {"Y": "t7"} and state.ingesting_tracks == frozenset()

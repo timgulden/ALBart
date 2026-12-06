@@ -36,6 +36,27 @@ class IngestResult(NamedTuple):
         return self.ok
 
 
+def find_library_twin(track_id: str, sp, db: DatabaseClient, item: dict | None = None) -> Optional[str]:
+    """The library's ID for this recording, if it has it under another ID.
+
+    Spotify often plays a different release of a recording the library
+    already has (relinking).  Cheap: one metadata call and one query — no
+    audio, no model.  Returns None when there is no twin or on any error.
+    """
+    try:
+        track = normalize_track(item if item is not None else sp.track(track_id))
+        if track is None:
+            return None
+        twin = db.find_same_title_artist(track["title"], track["artist"], track_id)
+    except Exception as e:
+        logger.warning("Duplicate check failed for %s: %s", track_id, e)
+        return None
+    if twin:
+        logger.info("%s — %s is already in the library as %s (playing as %s)",
+                    track["artist"], track["title"], twin, track_id)
+    return twin
+
+
 def ingest_track(
     track_id: str,
     sp,  # spotipy.Spotify
@@ -77,17 +98,10 @@ def ingest_track(
         logger.error("Could not normalize track %s", track_id)
         return IngestResult(False)
 
-    # Spotify often plays a different release of a recording the library
-    # already has (relinking).  Storing it again would put the same song on
-    # the map twice, so treat it as an alias instead.
-    try:
-        twin = db.find_same_title_artist(track["title"], track["artist"], track_id)
-    except Exception as e:
-        logger.warning("Duplicate check failed for %s: %s", track_id, e)
-        twin = None
+    # Another release of a recording the library already has: storing it
+    # again would put the same song on the map twice.
+    twin = find_library_twin(track_id, sp, db, item)
     if twin:
-        logger.info("%s — %s is already in the library as %s; not ingesting %s",
-                    track["artist"], track["title"], twin, track_id)
         return IngestResult(True, alias_of=twin)
 
     logger.info("Ingesting: %s — %s", track["artist"], track["title"])
