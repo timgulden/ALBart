@@ -108,9 +108,15 @@ The orbit is a two-phase state machine cycling through anchor tracks:
 
 Anchors are proposed by Claude as "Artist — Title" descriptions and resolved to library tracks by `find_track` (substring scoring — it can mis-resolve short titles and remixes, and silently picks something else when the track is not in the library). The state machine is pure (`core/orbit_logic.py`).
 
-### On-the-fly Ingestion
+### Ingestion: capturing what gets played
 
-When Spotify plays a track that is not in the library, `effects/ingest.py` downloads a preview, embeds it with CLAP, projects to 25D and inserts it. It runs CLAP on the engine's time, so it must never block the poll loop long enough to miss a track ending, and it must go through `_canonical_id` first or relinked tracks become duplicates.
+The library is meant to hold everything the user listens to. Three ways in, all through the one `ingest_track` in `effects/ingest.py` (preview → CLAP → 25D → insert):
+
+- **Live capture**: when Spotify plays a track that is not in the library, it is ingested on a worker thread while it plays.
+- **Startup catch-up** (`effects/catchup.py`): the DJ is often off for weeks while Spotify is used elsewhere. When a session starts, a background thread reads the listening history (last 50 plays plus the short/medium/long-term top-track rankings, read to the end — they are ordered by affinity, not date) and ingests every track with no row. It needs its own token: `python3 tools/spotify_login.py --library` (stored in `.cache-pipeline`, never the DJ's `.cache`); without it the catch-up logs one line and is skipped.
+- **Manual import**: `python3 -m albart.pipeline.ingest_playlist <playlist/album URL or file of track URLs>`.
+
+Rules: ingestion never runs on the poll loop (the audio model takes seconds to load); one ingest at a time (`Engine._ingest_lock`); a track playing under a different ID than the library's (relinking, another release) is an alias, found by title + artist before anything is downloaded, never a second row; a track that could not be ingested keeps its row (`no_preview` / `error`) so it is not retried on every start.
 
 ### Claude API
 
@@ -168,7 +174,8 @@ ALBart/
       database.py             # PostgreSQL + pgvector client
       playback.py             # Playback interface the engine depends on
       spotify.py              # Spotify playback control (relinking, device fallback)
-      ingest.py               # On-the-fly ingestion of unknown tracks
+      ingest.py               # Ingestion of one track (live capture, catch-up)
+      catchup.py              # Startup catch-up from the listening history
       umap_projector.py       # Parametric 512D → 25D projection
       broadcast.py            # UDP broadcast to map display
       udp_listener.py         # Live audio embedding receiver
@@ -202,7 +209,7 @@ ALBart/
 
   tests/                      # Unit tests (pure logic, zero infrastructure)
   tools/                      # Offline analysis and diagnostic scripts
-    spotify_login.py          # Re-authorize Spotify
+    spotify_login.py          # Re-authorize Spotify (--library: listening history)
   docker-compose.yml          # PostgreSQL + pgvector (alternative to local install)
   setup_database.py           # One-command database build
   config.yaml                 # Listener/MapView/pipeline settings (no secrets)

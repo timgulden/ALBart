@@ -555,3 +555,31 @@ class TestRelinkedTrackAtStartup:
         state = rig.engine._check_ingestion_completions(state)
         assert state.history == ("t3", "t7") and state.played == frozenset({"t3", "t7"})
         assert rig.aliases == {"Y": "t7"} and state.ingesting_tracks == frozenset()
+
+
+class TestLibraryCatchup:
+    def test_runs_on_its_own_thread_and_updates_the_library_size(self, rig, monkeypatch):
+        import threading
+        from albart.effects.ingest import IngestResult
+        from albart.pipeline import spotify as history
+        monkeypatch.setattr(history, "fetch_history_track_ids",
+                            lambda sp, should_stop=None: ["t1", "brand-new", "other-release"])
+        rig.db.get_known_track_ids = lambda: set(rig.db.tracks)
+        threads = []
+
+        def ingest(track_id, sp):
+            threads.append(threading.current_thread().name)
+            if track_id == "brand-new":
+                rig.db.tracks["brand-new"] = 99.0
+                return IngestResult(True)
+            return IngestResult(True, alias_of="t2")
+
+        rig.engine._ingest_worker = ingest
+        assert rig.engine.start_library_catchup(object())
+        rig.engine._catchup_thread.join(timeout=5)
+        status = rig.engine.get_catchup_status()
+        assert status == {"state": "finished", "new": 2, "done": 2, "added": 1,
+                          "already_had": 1, "failed": 0}
+        assert set(threads) == {"LibraryCatchup"}
+        run(rig, 5)                                    # the poll loop applies the new size
+        assert rig.engine.get_snapshot().total_tracks == 31

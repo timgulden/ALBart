@@ -10,8 +10,11 @@ from spotipy.oauth2 import SpotifyOAuth
 
 logger = logging.getLogger(__name__)
 
-SCOPE = "user-top-read"
+# Reading the listening history: top tracks (deep) and recent plays.
+SCOPE = "user-top-read user-read-recently-played"
+CACHE_PATH = ".cache-pipeline"
 PAGE_SIZE = 50
+TIME_RANGES = ("short_term", "medium_term", "long_term")   # ~4 weeks, ~6 months, years
 
 
 def get_client() -> spotipy.Spotify:
@@ -26,9 +29,69 @@ def get_client() -> spotipy.Spotify:
             "SPOTIPY_REDIRECT_URI", "http://127.0.0.1:8888/callback"
         ),
         scope=SCOPE,
-        cache_path=".cache-pipeline",
+        cache_path=CACHE_PATH,
     )
     return spotipy.Spotify(auth_manager=auth)
+
+
+def get_cached_client() -> spotipy.Spotify | None:
+    """A client for the listening history, or None if not authorized yet.
+
+    Never opens a browser or prompts: for use inside the running DJ, where
+    an interactive login would hang a thread.  Authorize once with
+    ``python3 tools/spotify_login.py --library``.
+    """
+    try:
+        auth = SpotifyOAuth(scope=SCOPE, cache_path=CACHE_PATH, open_browser=False)
+        token = auth.validate_token(auth.cache_handler.get_cached_token())
+    except Exception as e:
+        logger.warning("Could not read the listening-history token: %s", e)
+        return None
+    if not token:
+        return None
+    return spotipy.Spotify(auth_manager=auth, requests_timeout=10)
+
+
+def fetch_history_track_ids(sp: spotipy.Spotify, should_stop=lambda: False) -> list[str]:
+    """Every track ID Spotify will tell us the user has listened to.
+
+    Most recent evidence first: the last 50 plays, then the top-track
+    rankings for the last weeks, months and years.  The rankings are
+    ordered by affinity, not by date — a new discovery can sit anywhere in
+    them — so they are read to the end rather than until a known track.
+    Each source is best-effort: one failing does not lose the others.
+    """
+    ids: list[str] = []
+    seen: set[str] = set()
+
+    def add(track_id) -> None:
+        if track_id and track_id not in seen:
+            seen.add(track_id)
+            ids.append(track_id)
+
+    try:
+        recent = sp.current_user_recently_played(limit=PAGE_SIZE)
+        for entry in recent.get("items", []):
+            add((entry.get("track") or {}).get("id"))
+    except Exception as e:
+        logger.warning("Could not read recently played tracks: %s", e)
+
+    for time_range in TIME_RANGES:
+        offset = 0
+        try:
+            while not should_stop():
+                page = sp.current_user_top_tracks(
+                    limit=PAGE_SIZE, offset=offset, time_range=time_range)
+                items = page.get("items", [])
+                for item in items:
+                    add(item.get("id"))
+                offset += len(items)
+                if not items or page.get("next") is None:
+                    break
+        except Exception as e:
+            logger.warning("Could not read %s top tracks past %d: %s", time_range, offset, e)
+        logger.info("Listening history: %s read (%d tracks so far)", time_range, len(ids))
+    return ids
 
 
 def fetch_top_tracks(sp: spotipy.Spotify) -> list[dict]:

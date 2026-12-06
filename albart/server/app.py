@@ -157,6 +157,25 @@ def _run_engine(engine: Engine, seed: Optional[str], autoplay: bool = True) -> N
         logger.exception("Engine loop ended with an error")
 
 
+def _start_library_catchup(engine: Engine) -> None:
+    """Catch the library up with what was played while the DJ was off.
+
+    Needs a one-time authorization to read the listening history; without
+    it this is skipped (playback is unaffected).
+    """
+    try:
+        from albart.pipeline.spotify import get_cached_client
+        history_sp = get_cached_client()
+        if history_sp is None:
+            logger.info(
+                "Library catch-up skipped: not authorized to read the listening "
+                "history. Run once: python3 tools/spotify_login.py --library")
+            return
+        engine.start_library_catchup(history_sp)
+    except Exception:
+        logger.exception("Library catch-up could not be started")
+
+
 def _engine_alive() -> bool:
     return (
         _engine is not None
@@ -255,6 +274,7 @@ def get_status() -> StatusResponse:
         mood_in_count=_engine.get_mood_in_count(),
         played_count=len(state.played),
         total_tracks=state.total_tracks,
+        library_catchup=_engine.get_catchup_status(),
         history=history,
         volume=state.playback.volume,
         orbit_active=state.orbit is not None,
@@ -328,6 +348,7 @@ def start_session(req: StartRequest) -> dict:
             target=_run_engine, args=(_engine, seed), daemon=True,
         )
         _engine_thread.start()
+        _start_library_catchup(_engine)
 
     return {"status": "started", "seed": seed}
 
@@ -990,6 +1011,7 @@ def auto_start() -> None:
         )
         _engine_thread.start()
         logger.info("Auto-started DJ session")
+        _start_library_catchup(_engine)
     except Exception as e:
         logger.warning("Auto-start failed: %s", e)
 

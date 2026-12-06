@@ -50,6 +50,7 @@ interface Status {
   mood_in_count: number
   played_count: number
   total_tracks: number
+  library_catchup?: { state: string; new: number; done: number; added: number; already_had: number; failed: number } | null
   history: TrackInfo[]
   volume: number
   orbit_active: boolean
@@ -536,6 +537,19 @@ function App() {
                   <span style={{ fontSize: 14, color: '#666' }}>
                     {status.played_count} / {status.total_tracks} played
                   </span>
+                  {status.library_catchup && ['reading', 'ingesting'].includes(status.library_catchup.state) && (
+                    <span style={{ fontSize: 13, color: '#888' }}
+                      title="Adding tracks you listened to while the DJ was off">
+                      {status.library_catchup.state === 'reading'
+                        ? '· reading listening history…'
+                        : `· adding new tracks ${status.library_catchup.done} / ${status.library_catchup.new}`}
+                    </span>
+                  )}
+                  {status.library_catchup?.state === 'finished' && status.library_catchup.added > 0 && (
+                    <span style={{ fontSize: 13, color: '#888' }}>
+                      · {status.library_catchup.added} new tracks added
+                    </span>
+                  )}
                   <span style={{ flex: 1 }} />
                   {isPlaying && status?.dj_active !== false && (
                     <>

@@ -97,6 +97,9 @@ class StatusResponse(BaseModel):
     playing: bool                  # a DJ session exists and its engine is running
     engine_alive: bool = False     # same as ``playing``; explicit name for the UI
     spotify_playing: bool = False  # Spotify is actually playing right now
+    # Progress of the startup library catch-up (None if it has not run):
+    # {state, new, done, added, already_had, failed}
+    library_catchup: Optional[dict] = None
     current_track: Optional[TrackInfo] = None
     progress_ms: int = 0
     duration_ms: int = 0

@@ -283,6 +283,14 @@ class DatabaseClient:
                     (umap_25d, track_id),
                 )
 
+    def get_known_track_ids(self) -> set[str]:
+        """Every track ID with a row, whatever its status — including
+        tracks that could not be embedded, so they are not tried again."""
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT track_id FROM tracks")
+                return {row[0] for row in cur.fetchall()}
+
     def find_same_title_artist(
         self, title: str, artist: str, exclude_id: str,
     ) -> Optional[str]:

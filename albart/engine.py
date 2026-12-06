@@ -149,6 +149,11 @@ class Engine:
         self._ingest_failed: set[str] = set()
         self._clap_model = None  # lazy-loaded on first ingestion
         self._clap_lock = threading.Lock()
+        # One ingest at a time: live capture and the startup catch-up share
+        # the model, and live capture waits at most one track for its turn.
+        self._ingest_lock = threading.Lock()
+        self._catchup_thread: Optional[threading.Thread] = None
+        self._catchup_status: Optional[dict] = None
         self._display_cache: dict[str, tuple[str | None, str | None]] = {}
 
     # ── Thread-safe interface for the server ──────────────────────────
@@ -970,16 +975,59 @@ class Engine:
     def _ingest_worker(self, track_id: str, sp):
         """Runs on the ingestion thread: load the model if needed, ingest."""
         from albart.effects.ingest import IngestResult, find_library_twin, ingest_track
-        # Cheap check first: no need to load the model for a track the
-        # library already has under another ID.
-        twin = find_library_twin(track_id, sp, self._db)
-        if twin:
-            return IngestResult(True, alias_of=twin)
-        clap_model, clap_processor, clap_device = self._get_clap_model()
-        return ingest_track(
-            track_id, sp, self._db, self._projector,
-            clap_model, clap_processor, clap_device, self._norm_target,
+        with self._ingest_lock:
+            # Cheap check first: no need to load the model for a track the
+            # library already has under another ID.
+            twin = find_library_twin(track_id, sp, self._db)
+            if twin:
+                return IngestResult(True, alias_of=twin)
+            clap_model, clap_processor, clap_device = self._get_clap_model()
+            return ingest_track(
+                track_id, sp, self._db, self._projector,
+                clap_model, clap_processor, clap_device, self._norm_target,
+            )
+
+    # ── Library catch-up ───────────────────────────────────────────
+
+    def start_library_catchup(self, history_sp) -> bool:
+        """Ingest what was listened to while the DJ was off, in the background.
+
+        ``history_sp`` is a Spotify client allowed to read the listening
+        history.  Runs on its own thread and never touches DJ state except
+        to update the library size.  Returns False if one is already running.
+        """
+        if self._catchup_thread is not None and self._catchup_thread.is_alive():
+            return False
+        from albart.effects.catchup import run_catchup
+        from albart.pipeline.spotify import fetch_history_track_ids
+
+        def ingest_one(track_id: str):
+            result = self._ingest_worker(track_id, history_sp)
+            if result and not getattr(result, "alias_of", None):
+                total = self._db.get_total_tracks()
+                self.enqueue_action(lambda s: s.model_copy(update={"total_tracks": total}))
+            return result
+
+        def report(status: dict) -> None:
+            self._catchup_status = status
+
+        self._catchup_thread = threading.Thread(
+            target=run_catchup,
+            kwargs=dict(
+                fetch_history=lambda: fetch_history_track_ids(history_sp, self._stop_event.is_set),
+                known_ids=self._db.get_known_track_ids,
+                ingest_one=ingest_one,
+                should_stop=self._stop_event.is_set,
+                report=report,
+            ),
+            name="LibraryCatchup", daemon=True,
         )
+        self._catchup_thread.start()
+        return True
+
+    def get_catchup_status(self) -> Optional[dict]:
+        """Progress of the library catch-up, or None if it never ran."""
+        return self._catchup_status
 
     def _start_ingestion(self, state: DJState, track_id: str) -> DJState:
         """Launch background ingestion if not already running for this track."""
