@@ -367,3 +367,50 @@ class TestSeeding:
         rig = fresh_engine(monkeypatch, tmp_path)
         state = self._seed(rig, None)
         assert len(rig.playback.plays) == 1 and len(state.history) == 1
+
+
+class TestOrbitTransit:
+    def _orbit(self, rig, a="t2", b="t27"):
+        from albart.core.state import OrbitAnchorState, OrbitState
+        orbit = OrbitState(anchors=(
+            OrbitAnchorState(description="A", track_id=a),
+            OrbitAnchorState(description="B", track_id=b),
+        ), dwell_start_mono=rig.clock.now - 10_000)     # dwell already over
+        rig.engine.update_param("orbit", orbit)
+
+    def test_transit_length_follows_the_real_distance(self, rig):
+        from albart.core.orbit_logic import compute_transit_steps
+        self._orbit(rig)                                 # t0 → t27: far
+        run(rig, 10)
+        orbit = rig.engine.get_snapshot().orbit
+        assert orbit.phase.value == "transit"
+        assert orbit.transit_total == compute_transit_steps(27.0) == 10
+        assert orbit.transit_remaining == 9
+
+    def test_short_transit_gets_few_steps(self, rig):
+        self._orbit(rig, a="t5", b="t1")                 # t0 → t1 on a compressed scale
+        rig.db.compute_initial_transit_distance = lambda a, b: 0.3
+        run(rig, 10)
+        orbit = rig.engine.get_snapshot().orbit
+        assert orbit.transit_total == 1 and orbit.arrived
+
+    def test_search_that_finds_nothing_does_not_burn_transit_steps(self, rig):
+        self._orbit(rig)
+        real = rig.db.find_neighbors_25d
+        rig.db.find_neighbors_25d = lambda *a, **k: []
+        run(rig, 60)                                     # twelve failed attempts
+        state = rig.engine.get_snapshot()
+        assert state.next_pick is None
+        assert state.orbit.phase.value == "dwell"        # transit not even begun
+        rig.db.find_neighbors_25d = real
+        run(rig, 10)
+        orbit = rig.engine.get_snapshot().orbit
+        assert orbit.phase.value == "transit" and orbit.transit_remaining == orbit.transit_total - 1
+
+    def test_whole_transit_plays_one_track_per_step(self, rig):
+        self._orbit(rig)
+        run(rig, 2300)                                   # 11 tracks of 200 s
+        state = rig.engine.get_snapshot()
+        labels = [label for _, label in state.set_starts]
+        assert labels.count("ORBIT TRANSIT") == 1 and labels.count("ORBIT DWELL") == 1
+        assert state.orbit.phase.value == "dwell" and state.orbit.current_index == 1

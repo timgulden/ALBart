@@ -278,6 +278,7 @@ def _initiate_pick(
     # ── Long hop (set change) ────────────────────────────────────────
     if time_since_hop >= state.hop_interval_seconds and len(state.history) >= 2:
         state = state.model_copy(update={
+            "hop_time_before_pick": state.last_hop_time,
             "last_hop_time": now,
             "pending_hop_type": "NEW SET",
         })
@@ -310,6 +311,8 @@ def _initiate_orbit_pick(
     assert orbit is not None
     last_tid = state.history[-1]
     commands: list[Command] = list(pending_commands)
+    # Everything below advances the orbit for a pick that may never play.
+    state = state.model_copy(update={"orbit_before_pick": orbit})
 
     # ── Check transit arrival → transition to dwell ────────────────────
     # arrived=True is set at pick time when the last transit step runs.
@@ -465,7 +468,7 @@ def _on_no_candidates(
 
     if query is None or query.relax >= 3:
         return LogicResult(
-            state=state.model_copy(update={"played": recent}),
+            state=on_pick_failed(state).model_copy(update={"played": recent}),
             log_message="No candidates found — will retry",
         )
 
@@ -510,9 +513,26 @@ def _on_no_candidates(
         )
 
     return LogicResult(
-        state=state.model_copy(update={"played": recent}),
+        state=on_pick_failed(state).model_copy(update={"played": recent}),
         log_message="No candidates found — will retry",
     )
+
+
+def on_pick_failed(state: DJState) -> DJState:
+    """A pick was started but produced no track: give back the progress
+    it had claimed (orbit phase and transit step, the set-change timer and
+    label), so the next attempt makes the same move again."""
+    updates: dict = {
+        "pending_hop_type": None,
+        "orbit_picked": False,
+        "orbit_before_pick": None,
+        "hop_time_before_pick": None,
+    }
+    if state.orbit is not None and state.orbit_before_pick is not None:
+        updates["orbit"] = state.orbit_before_pick
+    if state.hop_time_before_pick is not None:
+        updates["last_hop_time"] = state.hop_time_before_pick
+    return state.model_copy(update=updates)
 
 
 # ---------------------------------------------------------------------------
@@ -581,6 +601,8 @@ def on_track_played(
         "next_pick": None,
         "monitored_track": None,
         "last_play_time": now,
+        "orbit_before_pick": None,
+        "hop_time_before_pick": None,
         # Whatever was known about an earlier stop no longer applies: if
         # this track fails to come up, that is a stall, not a user pause.
         "idle_since": None,
@@ -621,12 +643,11 @@ def on_override(
             state=state.model_copy(update={"dj_active": True}),
             log_message=f"Override ignored — already playing {track_id}",
         )
-    state = state.model_copy(update={
+    # A pending pick is replaced: it gives back the orbit step it claimed.
+    state = on_pick_failed(state).model_copy(update={
         "dj_active": True,
         "next_pick": None,
         "monitored_track": None,
-        "pending_hop_type": None,
-        "orbit_picked": False,
         "last_hop_time": now,
     })
     return LogicResult(

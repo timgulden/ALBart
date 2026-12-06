@@ -831,6 +831,7 @@ def apply_orbit(req: OrbitDescriptorsUpdate) -> dict:
                 "orbit": orbit,
                 "pending_hop_type": "ORBIT DWELL",
                 "orbit_picked": True,
+                "orbit_before_pick": None,
             })
 
         _engine.enqueue_action(_apply_orbit)
@@ -860,6 +861,7 @@ def clear_orbit() -> dict:
             "monitored_track": state.monitored_track if keep else None,
             "pending_hop_type": state.pending_hop_type if keep else None,
             "orbit_picked": False,
+            "orbit_before_pick": None,
             "last_hop_time": time.monotonic(),
         })
 

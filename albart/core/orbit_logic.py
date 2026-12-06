@@ -105,6 +105,28 @@ def start_transit(
     })
 
 
+def plan_transit(orbit: OrbitState, distance: float) -> OrbitState:
+    """Size a transit from the real distance to its anchor.
+
+    The pick logic starts a transit before the distance is known (it
+    cannot query the database) with a placeholder.  The engine calls this
+    with the real 25D distance while executing the first step: the step
+    count is re-planned, keeping that one step as taken.
+    """
+    if orbit.phase != OrbitPhase.TRANSIT:
+        return orbit
+    first_step_only = orbit.transit_remaining == orbit.transit_total - 1
+    if not first_step_only:
+        return orbit
+    steps = compute_transit_steps(distance)
+    return orbit.model_copy(update={
+        "transit_total": steps,
+        "transit_remaining": steps - 1,
+        "arrived": steps - 1 <= 0,
+        "transit_initial_dist": distance,
+    })
+
+
 def advance_transit_step(orbit: OrbitState) -> tuple[OrbitState, float]:
     """Decrement transit steps and return the linear interpolation fraction.
 

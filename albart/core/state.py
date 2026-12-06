@@ -138,6 +138,11 @@ class DJState(BaseModel, frozen=True):
     monitor_start: float = 0.0             # when monitoring began
     pending_hop_type: str | None = None    # "NEW SET", "ORBIT DWELL", "ORBIT TRANSIT", or None
     orbit_picked: bool = False
+    # Orbit and hop timer as they were before the pending pick advanced them.
+    # A pick that never plays (no candidates, replaced by the user) gives its
+    # progress back, so a failed search cannot burn transit steps.
+    orbit_before_pick: OrbitState | None = None
+    hop_time_before_pick: float | None = None
 
     # ── Sub-states ───────────────────────────────────────────────────
     orbit: OrbitState | None = None

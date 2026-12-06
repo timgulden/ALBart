@@ -44,6 +44,7 @@ from albart.core.navigation import (
     PLAY_LEAD_MS,
     on_activate,
     on_neighbors_found,
+    on_pick_failed,
     on_poll_tick,
     on_track_played,
 )
@@ -237,6 +238,12 @@ class Engine:
         # Asking the DJ for a track puts it back in control; otherwise a
         # paused DJ plays this one track and then stalls in silence.
         state = state.model_copy(update={"dj_active": True})
+        if state.next_pick is not None:
+            # The pending pick is replaced: it gives back the orbit step
+            # or set change it had claimed.
+            state = on_pick_failed(state).model_copy(update={
+                "next_pick": None, "monitored_track": None,
+            })
 
         now = time.monotonic()
         last_tid = state.history[-1]
@@ -320,6 +327,12 @@ class Engine:
         # Asking the DJ for a track puts it back in control; otherwise a
         # paused DJ plays this one track and then stalls in silence.
         state = state.model_copy(update={"dj_active": True})
+        if state.next_pick is not None:
+            # The pending pick is replaced: it gives back the orbit step
+            # or set change it had claimed.
+            state = on_pick_failed(state).model_copy(update={
+                "next_pick": None, "monitored_track": None,
+            })
 
         now = time.monotonic()
 
@@ -823,6 +836,18 @@ class Engine:
         picked each transit, creating varied paths.
         """
         origin_tid = cmd.current_track_id
+        if state.orbit is not None:
+            # Size the transit from the real distance (the pick logic had
+            # only a placeholder), so far anchors get more steps than near ones.
+            from albart.core.orbit_logic import plan_transit
+            dist = self._db.compute_initial_transit_distance(
+                origin_tid, cmd.target_anchor_track_id)
+            if state.orbit.transit_initial_dist == 1.0 and dist != 1.0:
+                planned = plan_transit(state.orbit, dist)
+                if planned is not state.orbit:
+                    logger.info("Transit planned: distance %.3f → %d steps", dist, planned.transit_total)
+                    cmd = cmd.model_copy(update={"transit_remaining": planned.transit_remaining + 1})
+                    state = state.model_copy(update={"orbit": planned})
         total = state.orbit.transit_total if state.orbit else 10
         steps_used = total - cmd.transit_remaining + 1
         fraction = steps_used / total
@@ -830,7 +855,8 @@ class Engine:
             origin_tid, cmd.target_anchor_track_id, fraction,
         )
         if target is None:
-            return state
+            logger.warning("Transit target could not be computed — step not taken")
+            return on_pick_failed(state)
 
         # Log transit step details (in 25D)
         anchor_emb = self._db.get_embedding_25d(cmd.target_anchor_track_id)
