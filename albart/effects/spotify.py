@@ -30,10 +30,14 @@ def _same_recording(a: dict, b: dict) -> bool:
         artists = t.get("artists") or [{}]
         return (artists[0].get("name") or "").casefold()
 
+    name_a = (a.get("name") or "").casefold()
+    artist_a = first_artist(a)
+    if not name_a or not artist_a:
+        return False  # too little metadata to call two tracks the same
     return (
-        (a.get("name") or "").casefold() == (b.get("name") or "").casefold()
-        and first_artist(a) == first_artist(b)
-        and abs(a.get("duration_ms", 0) - b.get("duration_ms", 0)) <= 2000
+        name_a == (b.get("name") or "").casefold()
+        and artist_a == first_artist(b)
+        and abs((a.get("duration_ms") or 0) - (b.get("duration_ms") or 0)) <= 2000
     )
 
 
@@ -59,9 +63,12 @@ class SpotifyClient:
     @staticmethod
     def create(scope: str = "user-read-playback-state,user-modify-playback-state") -> SpotifyClient:
         """Create and verify a SpotifyClient from environment variables."""
+        # Explicit timeouts: the token refresh otherwise has none, and a
+        # stalled connection would hang the poll loop without an exception.
         sp = spotipy.Spotify(
-            auth_manager=SpotifyOAuth(scope=scope),
+            auth_manager=SpotifyOAuth(scope=scope, requests_timeout=5),
             retries=0,
+            requests_timeout=5,
         )
         user = sp.current_user()
         logger.info("Spotify: logged in as %s", user["display_name"])
@@ -72,30 +79,32 @@ class SpotifyClient:
         import time
         try:
             pb = self.sp.current_playback()
+            # Spotify sends explicit nulls (e.g. volume on some devices), so
+            # ``.get(key, default)`` is not enough.
+            volume = -1
+            device = (pb or {}).get("device") or {}
+            if device.get("volume_percent") is not None:
+                volume = device["volume_percent"]
+            if device.get("id"):
+                self._relink["device_id"] = device["id"]
+                self._relink["device_name"] = device.get("name")
             if pb and pb.get("item"):
-                volume = -1
-                if pb.get("device"):
-                    volume = pb["device"].get("volume_percent", -1)
-                    if pb["device"].get("id"):
-                        self._relink["device_id"] = pb["device"]["id"]
-                        self._relink["device_name"] = pb["device"].get("name")
                 return PlaybackSnapshot(
-                    progress_ms=pb.get("progress_ms", 0),
-                    duration_ms=pb["item"].get("duration_ms", 0),
+                    progress_ms=pb.get("progress_ms") or 0,
+                    duration_ms=pb["item"].get("duration_ms") or 0,
                     snapshot_time=time.monotonic(),
-                    is_playing=pb.get("is_playing", False),
+                    is_playing=bool(pb.get("is_playing")),
                     volume=volume,
                     current_track_id=self._canonical_id(pb["item"]),
                 )
             # Nothing playing
             return PlaybackSnapshot(
                 snapshot_time=time.monotonic(),
-                is_playing=pb.get("is_playing", False) if pb else False,
-                volume=pb["device"].get("volume_percent", -1) if pb and pb.get("device") else -1,
+                is_playing=bool(pb.get("is_playing")) if pb else False,
+                volume=volume,
             )
         except Exception as e:
             logger.warning("Spotify poll error: %s", e)
-            import time
             return PlaybackSnapshot(snapshot_time=time.monotonic())
 
     def _canonical_id(self, item: dict) -> Optional[str]:
@@ -110,12 +119,12 @@ class SpotifyClient:
         remember the alias.
         """
         reported = item.get("id")
-        aliases = self._relink["aliases"]
-        if reported in aliases:
-            return aliases[reported]
         requested = self._relink["requested"]
         if not reported or not requested or reported == requested:
             return reported
+        aliases = self._relink["aliases"]
+        if reported in aliases:
+            return aliases[reported]
         pair = (reported, requested)
         if pair in self._relink["checked"]:
             return reported

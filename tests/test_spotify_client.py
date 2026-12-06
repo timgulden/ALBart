@@ -1,0 +1,137 @@
+"""Tests for effects/spotify.py against a fake spotipy client (no network)."""
+
+from __future__ import annotations
+
+from albart.effects.spotify import SpotifyClient, _same_recording
+
+
+class FakeSp:
+    """Stands in for spotipy.Spotify."""
+
+    def __init__(self, playback=None, tracks=None):
+        self.playback = playback
+        self.tracks = tracks or {}
+        self.track_calls = 0
+
+    def current_playback(self):
+        return self.playback
+
+    def track(self, track_id):
+        self.track_calls += 1
+        return self.tracks[track_id]
+
+    def start_playback(self, **kwargs):
+        return None
+
+
+def _item(track_id, name="Song", artist="Artist", duration_ms=200_000, isrc=None):
+    item = {
+        "id": track_id,
+        "name": name,
+        "artists": [{"name": artist}],
+        "duration_ms": duration_ms,
+    }
+    if isrc:
+        item["external_ids"] = {"isrc": isrc}
+    return item
+
+
+def _playback(item, **overrides):
+    pb = {
+        "item": item,
+        "is_playing": True,
+        "progress_ms": 30_000,
+        "device": {"id": "dev1", "name": "Downstairs", "volume_percent": 40},
+    }
+    pb.update(overrides)
+    return pb
+
+
+class TestPollPlayback:
+    def test_reports_playing_track(self):
+        client = SpotifyClient(sp=FakeSp(_playback(_item("X"))))
+        snap = client.poll_playback()
+        assert snap.current_track_id == "X"
+        assert snap.is_playing
+        assert snap.progress_ms == 30_000
+        assert snap.duration_ms == 200_000
+        assert snap.volume == 40
+
+    def test_null_volume_does_not_lose_the_track(self):
+        """Some devices report ``volume_percent: null``."""
+        pb = _playback(_item("X"))
+        pb["device"]["volume_percent"] = None
+        snap = SpotifyClient(sp=FakeSp(pb)).poll_playback()
+        assert snap.current_track_id == "X"
+        assert snap.is_playing
+        assert snap.volume == -1
+
+    def test_null_progress_does_not_lose_the_track(self):
+        snap = SpotifyClient(sp=FakeSp(_playback(_item("X"), progress_ms=None))).poll_playback()
+        assert snap.current_track_id == "X"
+        assert snap.progress_ms == 0
+
+    def test_null_volume_with_no_item(self):
+        pb = {"item": None, "is_playing": True,
+              "device": {"id": "dev1", "name": "D", "volume_percent": None}}
+        snap = SpotifyClient(sp=FakeSp(pb)).poll_playback()
+        assert snap.current_track_id is None
+        assert snap.is_playing
+        assert snap.volume == -1
+
+    def test_device_remembered_even_without_item(self):
+        """A device seen while playing a podcast is still a usable fallback."""
+        pb = {"item": None, "is_playing": True,
+              "device": {"id": "dev9", "name": "Kitchen", "volume_percent": 10}}
+        client = SpotifyClient(sp=FakeSp(pb))
+        client.poll_playback()
+        assert client._relink["device_id"] == "dev9"
+
+
+class TestCanonicalId:
+    def test_relinked_track_maps_back_to_requested(self):
+        sp = FakeSp(
+            _playback(_item("Y", isrc="US1")),
+            tracks={"X": _item("X", isrc="US1"), "Y": _item("Y", isrc="US1")},
+        )
+        client = SpotifyClient(sp=sp)
+        assert client.play_track("X")
+        assert client.poll_playback().current_track_id == "X"
+        calls = sp.track_calls
+        assert client.poll_playback().current_track_id == "X"
+        assert sp.track_calls == calls  # alias cached, no further lookups
+
+    def test_explicit_request_for_an_aliased_id_is_reported_as_itself(self):
+        """Y was learned as an alias of X; later the DJ plays Y on purpose."""
+        sp = FakeSp(
+            _playback(_item("Y", isrc="US1")),
+            tracks={"X": _item("X", isrc="US1"), "Y": _item("Y", isrc="US1")},
+        )
+        client = SpotifyClient(sp=sp)
+        client.play_track("X")
+        assert client.poll_playback().current_track_id == "X"
+        client.play_track("Y")
+        assert client.poll_playback().current_track_id == "Y"
+
+    def test_different_recording_is_not_aliased(self):
+        sp = FakeSp(
+            _playback(_item("Z", name="Other", isrc="US2")),
+            tracks={"X": _item("X", isrc="US1"), "Z": _item("Z", name="Other", isrc="US2")},
+        )
+        client = SpotifyClient(sp=sp)
+        client.play_track("X")
+        assert client.poll_playback().current_track_id == "Z"
+
+
+class TestSameRecording:
+    def test_same_isrc(self):
+        assert _same_recording(_item("a", isrc="US1"), _item("b", name="Other", isrc="US1"))
+
+    def test_title_artist_duration_fallback(self):
+        assert _same_recording(_item("a"), _item("b", duration_ms=201_000))
+        assert not _same_recording(_item("a"), _item("b", duration_ms=260_000))
+        assert not _same_recording(_item("a"), _item("b", artist="Someone Else"))
+
+    def test_empty_metadata_never_matches(self):
+        assert not _same_recording({}, {})
+        assert not _same_recording({"name": "Song"}, {"name": "Song"})
