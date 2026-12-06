@@ -335,15 +335,38 @@ def main() -> None:
     from albart.effects.database import DatabaseClient, DatabaseConfig
     db = DatabaseClient(DatabaseConfig())
 
+    # One recording, one row: another release of a track the library has
+    # (remaster, single, compilation copy) is recorded as an alias instead.
+    from albart.core.recording import recording_key
+    from albart.effects.ingest import find_library_twin
+    from albart.pipeline.spotify import normalize_track
+    db.ensure_recording_schema()
+    db.fill_recording_keys(recording_key)
+
     track_map = {}  # track_id → spotify track dict
     skip_count = 0
+    twin_count = 0
+    seen_keys: dict[str, str] = {}
     for track in raw_tracks:
         tid = track["id"]
         existing = db.get_track_metadata(tid)
         if existing and existing.get("embedding_status") == "ok":
             skip_count += 1
             continue
+        if find_library_twin(tid, None, db, item=track):
+            twin_count += 1
+            continue
+        # ...and two releases of one recording within this import.
+        normalized = normalize_track(track)
+        if normalized:
+            key = recording_key(normalized["title"], normalized["artist"])
+            if key in seen_keys:
+                twin_count += 1
+                continue
+            seen_keys[key] = tid
         track_map[tid] = track
+    if twin_count:
+        logger.info("%d tracks skipped: another release of a recording already present", twin_count)
 
     logger.info(
         "%d new tracks to ingest, %d already in database",

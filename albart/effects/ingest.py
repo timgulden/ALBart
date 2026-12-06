@@ -16,6 +16,7 @@ from typing import NamedTuple, Optional
 
 import numpy as np
 
+from albart.core.recording import recording_key
 from albart.effects.database import DatabaseClient
 from albart.pipeline import downloader, preprocess
 from albart.pipeline.deezer import lookup_preview_url as deezer_lookup
@@ -39,20 +40,29 @@ class IngestResult(NamedTuple):
 def find_library_twin(track_id: str, sp, db: DatabaseClient, item: dict | None = None) -> Optional[str]:
     """The library's ID for this recording, if it has it under another ID.
 
-    Spotify often plays a different release of a recording the library
-    already has (relinking).  Cheap: one metadata call and one query — no
-    audio, no model.  Returns None when there is no twin or on any error.
+    Spotify carries one recording under many track IDs (relinking, the
+    single, the remaster, the compilation copy); the library holds it once
+    (see ``core/recording.py`` for what counts as the same).  A known
+    alias costs one query; otherwise the title and artist come from
+    ``item`` when the caller already has the track object, else from one
+    metadata call.  A twin that is found is remembered as an alias.
+    Returns None when there is no twin or on any error.
     """
     try:
+        known = db.get_alias(track_id)
+        if known:
+            return known
         track = normalize_track(item if item is not None else sp.track(track_id))
         if track is None:
             return None
-        twin = db.find_same_title_artist(track["title"], track["artist"], track_id)
+        twin = db.find_recording(recording_key(track["title"], track["artist"]), track_id)
+        if twin:
+            db.add_alias(track_id, twin)
     except Exception as e:
         logger.warning("Duplicate check failed for %s: %s", track_id, e)
         return None
     if twin:
-        logger.info("%s — %s is already in the library as %s (playing as %s)",
+        logger.info("%s — %s is already in the library as %s (this release: %s)",
                     track["artist"], track["title"], twin, track_id)
     return twin
 
@@ -66,6 +76,7 @@ def ingest_track(
     clap_processor=None,
     clap_device: str = "cpu",
     norm_target: float = 0.12,
+    item: dict | None = None,
 ) -> IngestResult:
     """Ingest a single unknown Spotify track into the database.
 
@@ -87,11 +98,13 @@ def ingest_track(
         return IngestResult(True)
 
     # Step 1: Fetch metadata from Spotify
-    try:
-        item = sp.track(track_id)
-    except Exception as e:
-        logger.error("Spotify API error for %s: %s", track_id, e)
-        return IngestResult(False)
+    # (the catch-up already holds the track object: no extra API call)
+    if item is None:
+        try:
+            item = sp.track(track_id)
+        except Exception as e:
+            logger.error("Spotify API error for %s: %s", track_id, e)
+            return IngestResult(False)
 
     track = normalize_track(item)
     if track is None:
@@ -205,6 +218,7 @@ def _upsert_track(db: DatabaseClient, track: dict) -> None:
         art_path_32=track.get("art_path_32"),
         embedding_status=track.get("embedding_status", "pending"),
     )
+    db.set_recording_key(track["track_id"], recording_key(track["title"], track["artist"]))
 
 
 def _update_status(db: DatabaseClient, track_id: str, status: str) -> None:

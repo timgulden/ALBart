@@ -193,6 +193,7 @@ class DatabaseClient:
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(SCHEMA_SQL)
+        self.ensure_recording_schema()
         logger.info("Schema created / verified")
 
     # ── Track CRUD ───────────────────────────────────────────────────
@@ -283,30 +284,88 @@ class DatabaseClient:
                     (umap_25d, track_id),
                 )
 
-    def get_known_track_ids(self) -> set[str]:
-        """Every track ID with a row, whatever its status — including
-        tracks that could not be embedded, so they are not tried again."""
+    # ── One recording, one row ───────────────────────────────────────
+
+    def ensure_recording_schema(self) -> None:
+        """Add what duplicate detection needs (idempotent, additive): a
+        ``recording_key`` per track and the table of known aliases."""
         with self._conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT track_id FROM tracks")
-                return {row[0] for row in cur.fetchall()}
+                cur.execute("""
+                    ALTER TABLE tracks ADD COLUMN IF NOT EXISTS recording_key TEXT;
+                    CREATE INDEX IF NOT EXISTS tracks_recording_key_idx
+                        ON tracks (recording_key);
+                    CREATE TABLE IF NOT EXISTS track_aliases (
+                        alias_id   TEXT PRIMARY KEY,
+                        track_id   TEXT NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    );
+                """)
 
-    def find_same_title_artist(
-        self, title: str, artist: str, exclude_id: str,
-    ) -> Optional[str]:
-        """A navigable library track with this title and artist (any case)
-        under a different ID — another release of the same recording."""
+    def fill_recording_keys(self, key_fn) -> int:
+        """Compute ``recording_key`` for rows that have none.  Returns the
+        number filled.  ``key_fn(title, artist) -> str``."""
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT track_id, title, artist FROM tracks WHERE recording_key IS NULL")
+                rows = cur.fetchall()
+                if rows:
+                    psycopg2.extras.execute_batch(
+                        cur, "UPDATE tracks SET recording_key = %s WHERE track_id = %s",
+                        [(key_fn(title, artist), tid) for tid, title, artist in rows])
+        return len(rows)
+
+    def set_recording_key(self, track_id: str, key: str) -> None:
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE tracks SET recording_key = %s WHERE track_id = %s",
+                            (key, track_id))
+
+    def find_recording(self, key: str, exclude_id: str) -> Optional[str]:
+        """A navigable library track that is this recording under another ID."""
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """SELECT track_id FROM tracks
-                       WHERE lower(title) = lower(%s) AND lower(artist) = lower(%s)
-                         AND track_id <> %s AND umap_25d IS NOT NULL
+                       WHERE recording_key = %s AND track_id <> %s
+                         AND umap_25d IS NOT NULL
                        ORDER BY track_id LIMIT 1""",
-                    (title, artist, exclude_id),
+                    (key, exclude_id),
                 )
                 row = cur.fetchone()
                 return row[0] if row else None
+
+    def add_alias(self, alias_id: str, track_id: str) -> None:
+        """Remember that ``alias_id`` is the library's ``track_id``."""
+        if alias_id == track_id:
+            return
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO track_aliases (alias_id, track_id) VALUES (%s, %s)
+                       ON CONFLICT (alias_id) DO UPDATE SET track_id = EXCLUDED.track_id""",
+                    (alias_id, track_id))
+
+    def get_alias(self, alias_id: str) -> Optional[str]:
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT track_id FROM track_aliases WHERE alias_id = %s", (alias_id,))
+                row = cur.fetchone()
+                return row[0] if row else None
+
+    def get_aliases(self) -> dict[str, str]:
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT alias_id, track_id FROM track_aliases")
+                return dict(cur.fetchall())
+
+    def get_known_track_ids(self) -> set[str]:
+        """Every ID the library has dealt with: tracks with a row (whatever
+        their status, so failures are not tried again) and known aliases."""
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT track_id FROM tracks UNION SELECT alias_id FROM track_aliases")
+                return {row[0] for row in cur.fetchall()}
 
     def get_track(self, track_id: str) -> Optional[TrackRef]:
         with self._conn() as conn:

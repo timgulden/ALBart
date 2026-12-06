@@ -45,11 +45,28 @@ def run(force: bool = False, skip_spotify: bool = False) -> None:
         print(f"Fetched {len(tracks)} tracks from Spotify.")
 
         # --- Upsert into DB (skipping already-OK tracks unless --force) ---
+        # One recording, one row: another release of a track the library
+        # already has is recorded as an alias, not stored again.
+        from albart.core.recording import recording_key
+        lib = database.get_db()
+        lib.ensure_recording_schema()
+        lib.fill_recording_keys(recording_key)
+        twins = 0
         for track in tracks:
             existing = database.get_track(track["track_id"])
             if existing and existing["embedding_status"] == "ok" and not force:
                 continue
+            key = recording_key(track["title"], track["artist"])
+            if existing is None:
+                twin = lib.get_alias(track["track_id"]) or lib.find_recording(key, track["track_id"])
+                if twin:
+                    lib.add_alias(track["track_id"], twin)
+                    twins += 1
+                    continue
             database.upsert_track(track)
+            lib.set_recording_key(track["track_id"], key)
+        if twins:
+            print(f"Skipped {twins} tracks that are other releases of recordings already in the library.")
 
     # --- Reset errored tracks that have no preview file (stale/expired URLs) ---
     db = database.get_db()

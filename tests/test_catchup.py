@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from albart.effects.catchup import new_track_ids, run_catchup
 from albart.effects.ingest import IngestResult
-from albart.pipeline.spotify import fetch_history_track_ids
+from albart.pipeline.spotify import fetch_history_tracks
 
 
 def _run(history, known, ingest, stop=lambda: False):
@@ -85,11 +85,13 @@ class FakeHistorySp:
 def test_history_is_read_to_the_end_not_until_a_known_page():
     long_term = [f"old{i}" for i in range(120)] + ["new-deep"]
     sp = FakeHistorySp({"long_term": long_term, "short_term": ["s1"]}, recent=["r1", "s1"])
-    ids = fetch_history_track_ids(sp)
+    tracks = fetch_history_tracks(sp)
+    ids = list(tracks)
+    assert tracks["r1"] == {"id": "r1"}   # the track objects are kept: no second lookup
     assert ids[:2] == ["r1", "s1"]            # most recent evidence first, no duplicates
     assert "new-deep" in ids and len(ids) == 123
 
 
 def test_one_source_failing_keeps_the_others():
     sp = FakeHistorySp({"long_term": ["a"], "short_term": ["b"]}, fail_range="medium_term")
-    assert set(fetch_history_track_ids(sp)) == {"a", "b"}
+    assert set(fetch_history_tracks(sp)) == {"a", "b"}

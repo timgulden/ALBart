@@ -49,30 +49,32 @@ def get_cached_client() -> spotipy.Spotify | None:
         return None
     if not token:
         return None
-    return spotipy.Spotify(auth_manager=auth, requests_timeout=10)
+    # retries=0: when Spotify rate-limits, fail now — the default would
+    # sleep for the whole Retry-After (hours) inside the DJ process.
+    return spotipy.Spotify(auth_manager=auth, requests_timeout=10, retries=0)
 
 
-def fetch_history_track_ids(sp: spotipy.Spotify, should_stop=lambda: False) -> list[str]:
-    """Every track ID Spotify will tell us the user has listened to.
+def fetch_history_tracks(sp: spotipy.Spotify, should_stop=lambda: False) -> dict[str, dict]:
+    """Every track Spotify will tell us the user has listened to.
 
-    Most recent evidence first: the last 50 plays, then the top-track
-    rankings for the last weeks, months and years.  The rankings are
-    ordered by affinity, not by date — a new discovery can sit anywhere in
-    them — so they are read to the end rather than until a known track.
-    Each source is best-effort: one failing does not lose the others.
+    Returns ``{track_id: track object}``, most recent evidence first: the
+    last 50 plays, then the top-track rankings for the last weeks, months
+    and years.  The rankings are ordered by affinity, not by date — a new
+    discovery can sit anywhere in them — so they are read to the end
+    rather than until a known track.  The track objects are kept so that
+    nothing has to be looked up again one by one (Spotify rate-limits
+    that quickly).  Each source is best-effort.
     """
-    ids: list[str] = []
-    seen: set[str] = set()
+    tracks: dict[str, dict] = {}
 
-    def add(track_id) -> None:
-        if track_id and track_id not in seen:
-            seen.add(track_id)
-            ids.append(track_id)
+    def add(item) -> None:
+        if item and item.get("id") and item["id"] not in tracks:
+            tracks[item["id"]] = item
 
     try:
         recent = sp.current_user_recently_played(limit=PAGE_SIZE)
         for entry in recent.get("items", []):
-            add((entry.get("track") or {}).get("id"))
+            add(entry.get("track"))
     except Exception as e:
         logger.warning("Could not read recently played tracks: %s", e)
 
@@ -84,14 +86,14 @@ def fetch_history_track_ids(sp: spotipy.Spotify, should_stop=lambda: False) -> l
                     limit=PAGE_SIZE, offset=offset, time_range=time_range)
                 items = page.get("items", [])
                 for item in items:
-                    add(item.get("id"))
+                    add(item)
                 offset += len(items)
                 if not items or page.get("next") is None:
                     break
         except Exception as e:
             logger.warning("Could not read %s top tracks past %d: %s", time_range, offset, e)
-        logger.info("Listening history: %s read (%d tracks so far)", time_range, len(ids))
-    return ids
+        logger.info("Listening history: %s read (%d tracks so far)", time_range, len(tracks))
+    return tracks
 
 
 def fetch_top_tracks(sp: spotipy.Spotify) -> list[dict]:

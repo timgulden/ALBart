@@ -12,12 +12,21 @@ class StubDB:
     def __init__(self, existing=None, twin=None):
         self.existing, self.twin = existing, twin
         self.stored_25d = {}
+        self.aliases = {}
+        self.keys_asked = []
         self.upserts = 0
 
     def get_track_metadata(self, track_id):
         return self.existing
 
-    def find_same_title_artist(self, title, artist, exclude_id):
+    def get_alias(self, alias_id):
+        return self.aliases.get(alias_id)
+
+    def add_alias(self, alias_id, track_id):
+        self.aliases[alias_id] = track_id
+
+    def find_recording(self, key, exclude_id):
+        self.keys_asked.append(key)
         return self.twin
 
     def upsert_umap_25d(self, track_id, vec):
@@ -25,7 +34,11 @@ class StubDB:
 
 
 class StubSp:
+    def __init__(self):
+        self.calls = 0
+
     def track(self, track_id):
+        self.calls += 1
         return {"id": track_id}
 
 
@@ -54,3 +67,25 @@ def test_track_that_cannot_be_placed_on_the_map_is_not_a_success():
     db = StubDB(existing={"embedding_status": "ok", "umap_25d": None,
                           "embedding_512": np.ones(512, dtype=np.float32)})
     assert not ingest_track("T", StubSp(), db, projector=None)
+
+
+def test_twin_is_matched_by_recording_and_remembered(monkeypatch):
+    from albart.effects.ingest import find_library_twin
+    monkeypatch.setattr(ingest, "normalize_track", lambda item: {
+        "track_id": item["id"], "title": "New Slang - 2021 Remaster", "artist": "The Shins"})
+    db, sp = StubDB(twin="X"), StubSp()
+    assert find_library_twin("Y", sp, db) == "X"
+    assert db.keys_asked == ["new slang | the shins"]
+    assert db.aliases == {"Y": "X"}
+    # Next time it is a known alias: no Spotify call, no search.
+    assert find_library_twin("Y", sp, db) == "X"
+    assert sp.calls == 1 and len(db.keys_asked) == 1
+
+
+def test_twin_check_uses_the_track_object_it_is_given(monkeypatch):
+    from albart.effects.ingest import find_library_twin
+    monkeypatch.setattr(ingest, "normalize_track",
+                        lambda item: {"track_id": item["id"], "title": "T", "artist": "A"})
+    sp = StubSp()
+    find_library_twin("Y", sp, StubDB(), item={"id": "Y"})
+    assert sp.calls == 0

@@ -116,7 +116,7 @@ The library is meant to hold everything the user listens to. Three ways in, all 
 - **Startup catch-up** (`effects/catchup.py`): the DJ is often off for weeks while Spotify is used elsewhere. When a session starts, a background thread reads the listening history (last 50 plays plus the short/medium/long-term top-track rankings, read to the end — they are ordered by affinity, not date) and ingests every track with no row. It needs its own token: `python3 tools/spotify_login.py --library` (stored in `.cache-pipeline`, never the DJ's `.cache`); without it the catch-up logs one line and is skipped.
 - **Manual import**: `python3 -m albart.pipeline.ingest_playlist <playlist/album URL or file of track URLs>`.
 
-Rules: ingestion never runs on the poll loop (the audio model takes seconds to load); one ingest at a time (`Engine._ingest_lock`); a track playing under a different ID than the library's (relinking, another release) is an alias, found by title + artist before anything is downloaded, never a second row; a track that could not be ingested keeps its row (`no_preview` / `error`) so it is not retried on every start.
+Rules: ingestion never runs on the poll loop (the audio model takes seconds to load); one ingest at a time (`Engine._ingest_lock`); **one recording, one row** — a track that is another release of something the library has (relinking, remaster, single, compilation copy; `core/recording.py` defines "same", and keeps live/demo/remix/acoustic versions distinct) becomes a row in `track_aliases`, found before anything is downloaded, never a second track; the catch-up uses the track objects the history pull already returned and makes no per-track Spotify lookups (those are rate-limited within minutes); a track that could not be ingested keeps its row (`no_preview` / `error`) so it is not retried on every start.
 
 ### Claude API
 
@@ -168,6 +168,7 @@ ALBart/
       orbit_logic.py          # Pure orbit state machine
       mood.py                 # Mood descriptor logic
       sampling.py             # Unified weighted track selection
+      recording.py            # When two Spotify tracks are the same recording
       neighbor.py             # Neighbor query builder
 
     effects/                  # Side effects — all I/O lives here

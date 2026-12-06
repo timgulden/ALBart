@@ -484,6 +484,7 @@ class Engine:
                 seed_track_id = anchor_tid
                 logger.info("Seeding from orbit anchor: %s", seed_track_id)
 
+        self._load_known_aliases()
         pb = self._playback.poll_playback()
         now = time.monotonic()
 
@@ -519,6 +520,22 @@ class Engine:
             else:
                 logger.info("No Spotify device available — waiting for user to start")
         return state
+
+    def _load_known_aliases(self) -> None:
+        """Teach the playback client the aliases learned in earlier
+        sessions, so another release of a library track is recognised from
+        the first poll instead of being looked up again."""
+        if not hasattr(self._playback, "add_alias") or not hasattr(self._db, "get_aliases"):
+            return
+        try:
+            aliases = self._db.get_aliases()
+        except Exception as e:
+            logger.warning("Could not load known track aliases: %s", e)
+            return
+        for alias_id, track_id in aliases.items():
+            self._playback.add_alias(alias_id, track_id)
+        if aliases:
+            logger.info("Loaded %d known track aliases", len(aliases))
 
     def _adopt(self, state: DJState, track_id: str, now: float) -> DJState:
         """Take a track Spotify already has as the current position."""
@@ -972,19 +989,20 @@ class Engine:
                 logger.info("CLAP model loaded for ingestion (device=%s)", device)
             return self._clap_model
 
-    def _ingest_worker(self, track_id: str, sp):
+    def _ingest_worker(self, track_id: str, sp, item: Optional[dict] = None):
         """Runs on the ingestion thread: load the model if needed, ingest."""
         from albart.effects.ingest import IngestResult, find_library_twin, ingest_track
         with self._ingest_lock:
             # Cheap check first: no need to load the model for a track the
             # library already has under another ID.
-            twin = find_library_twin(track_id, sp, self._db)
+            twin = find_library_twin(track_id, sp, self._db, item)
             if twin:
                 return IngestResult(True, alias_of=twin)
             clap_model, clap_processor, clap_device = self._get_clap_model()
             return ingest_track(
                 track_id, sp, self._db, self._projector,
                 clap_model, clap_processor, clap_device, self._norm_target,
+                item=item,
             )
 
     # ── Library catch-up ───────────────────────────────────────────
@@ -999,10 +1017,18 @@ class Engine:
         if self._catchup_thread is not None and self._catchup_thread.is_alive():
             return False
         from albart.effects.catchup import run_catchup
-        from albart.pipeline.spotify import fetch_history_track_ids
+        from albart.pipeline.spotify import fetch_history_tracks
+
+        history: dict[str, dict] = {}
+
+        def fetch_history() -> list[str]:
+            history.update(fetch_history_tracks(history_sp, self._stop_event.is_set))
+            return list(history)
 
         def ingest_one(track_id: str):
-            result = self._ingest_worker(track_id, history_sp)
+            # The history already holds the track object: no per-track
+            # Spotify lookup (those get rate-limited within minutes).
+            result = self._ingest_worker(track_id, history_sp, history.get(track_id))
             if result and not getattr(result, "alias_of", None):
                 total = self._db.get_total_tracks()
                 self.enqueue_action(lambda s: s.model_copy(update={"total_tracks": total}))
@@ -1014,7 +1040,7 @@ class Engine:
         self._catchup_thread = threading.Thread(
             target=run_catchup,
             kwargs=dict(
-                fetch_history=lambda: fetch_history_track_ids(history_sp, self._stop_event.is_set),
+                fetch_history=fetch_history,
                 known_ids=self._db.get_known_track_ids,
                 ingest_one=ingest_one,
                 should_stop=self._stop_event.is_set,

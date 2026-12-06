@@ -157,6 +157,19 @@ def _run_engine(engine: Engine, seed: Optional[str], autoplay: bool = True) -> N
         logger.exception("Engine loop ended with an error")
 
 
+def _prepare_library(db: DatabaseClient) -> None:
+    """Make sure every track has its recording key (duplicate detection).
+    Additive and idempotent; a failure only weakens duplicate detection."""
+    try:
+        from albart.core.recording import recording_key
+        db.ensure_recording_schema()
+        filled = db.fill_recording_keys(recording_key)
+        if filled:
+            logger.info("Recording keys computed for %d tracks", filled)
+    except Exception:
+        logger.exception("Could not prepare duplicate detection")
+
+
 def _start_library_catchup(engine: Engine) -> None:
     """Catch the library up with what was played while the DJ was off.
 
@@ -305,6 +318,7 @@ def start_session(req: StartRequest) -> dict:
             _engine.request_stop()
             if _engine_thread is not None:
                 _engine_thread.join(timeout=15)
+        _prepare_library(db)
 
         _engine = Engine(
             db=db,
@@ -998,6 +1012,7 @@ def auto_start() -> None:
         broadcast = BroadcastClient()
         udp = UDPListener()
 
+        _prepare_library(db)
         _engine = Engine(
             db=db, playback=spotify, broadcast=broadcast,
             udp_listener=udp, mode="exact", temperature=0.5,

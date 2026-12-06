@@ -562,13 +562,16 @@ class TestLibraryCatchup:
         import threading
         from albart.effects.ingest import IngestResult
         from albart.pipeline import spotify as history
-        monkeypatch.setattr(history, "fetch_history_track_ids",
-                            lambda sp, should_stop=None: ["t1", "brand-new", "other-release"])
+        monkeypatch.setattr(history, "fetch_history_tracks", lambda sp, should_stop=None: {
+            "t1": {"id": "t1"}, "brand-new": {"id": "brand-new", "name": "N"},
+            "other-release": {"id": "other-release"}})
+        items = {}
         rig.db.get_known_track_ids = lambda: set(rig.db.tracks)
         threads = []
 
-        def ingest(track_id, sp):
+        def ingest(track_id, sp, item=None):
             threads.append(threading.current_thread().name)
+            items[track_id] = item
             if track_id == "brand-new":
                 rig.db.tracks["brand-new"] = 99.0
                 return IngestResult(True)
@@ -581,5 +584,6 @@ class TestLibraryCatchup:
         assert status == {"state": "finished", "new": 2, "done": 2, "added": 1,
                           "already_had": 1, "failed": 0}
         assert set(threads) == {"LibraryCatchup"}
+        assert items["brand-new"] == {"id": "brand-new", "name": "N"}   # no per-track lookup
         run(rig, 5)                                    # the poll loop applies the new size
         assert rig.engine.get_snapshot().total_tracks == 31
