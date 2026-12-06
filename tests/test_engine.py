@@ -1,0 +1,155 @@
+"""Engine tests: the real poll loop body against fake effects and a fake clock."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+import albart.engine as engine_module
+from albart.core.state import MoodState
+from albart.engine import Engine
+from tests.fakes import FakeBroadcast, FakeClock, FakeDB, FakePlayback, FakeUDP
+
+TICK = 5.0
+
+
+@pytest.fixture
+def rig(monkeypatch, tmp_path):
+    clock = FakeClock()
+    monkeypatch.setattr(engine_module, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(engine_module, "OVERRIDE_PATH", tmp_path / "dj_override.txt")
+    db = FakeDB()
+    playback = FakePlayback(clock)
+    engine = Engine(db, playback, FakeBroadcast(), FakeUDP())
+    # Start as if the DJ had been playing t0 for a while.
+    playback.play_track("t0")
+    engine._publish(engine._seed(engine.get_snapshot(), "t0"))
+    playback.plays.clear()
+    return SimpleNamespace(engine=engine, db=db, playback=playback, clock=clock)
+
+
+def run(rig, seconds: float) -> None:
+    for _ in range(int(seconds / TICK)):
+        rig.clock.advance(TICK)
+        rig.engine.tick()
+
+
+def no_immediate_repeats(plays: list[str]) -> bool:
+    return all(a != b for a, b in zip(plays, plays[1:]))
+
+
+class TestKeepsPlaying:
+    def test_plays_track_after_track(self, rig):
+        run(rig, 1000)
+        assert len(rig.playback.plays) >= 4
+        assert len(set(rig.playback.plays)) == len(rig.playback.plays)
+
+    def test_survives_a_database_outage(self, rig):
+        run(rig, 100)
+        rig.db.fail = True
+        run(rig, 300)          # the current track ends during the outage
+        rig.db.fail = False
+        before = len(rig.playback.plays)
+        run(rig, 300)
+        assert len(rig.playback.plays) > before
+
+    def test_failed_plays_are_retried_until_one_succeeds(self, rig):
+        rig.playback.play_ok = False
+        run(rig, 400)          # track ends; every play attempt fails
+        assert rig.playback.plays == []
+        rig.playback.play_ok = True
+        run(rig, 30)
+        assert len(rig.playback.plays) == 1
+
+    def test_recovers_when_the_session_vanishes(self, rig):
+        run(rig, 50)
+        rig.playback.drop_session()
+        run(rig, 60)
+        assert len(rig.playback.plays) == 1
+
+    def test_failed_polls_do_not_interrupt_the_track(self, rig):
+        run(rig, 20)
+        rig.playback.poll_ok = False
+        run(rig, 100)
+        assert rig.playback.plays == []
+        assert rig.engine.get_snapshot().history[-1] == "t0"
+
+    def test_tiny_mood_set_never_repeats_the_same_track_back_to_back(self, rig):
+        rig.engine._mood_mask = frozenset({"t1", "t2", "t3"})
+        rig.engine.update_param("mood", MoodState(descriptors=("x",)))
+        run(rig, 3000)
+        plays = rig.playback.plays
+        assert len(plays) >= 10
+        assert no_immediate_repeats(plays)
+
+    def test_empty_mood_set_does_not_silence_the_dj(self, rig):
+        rig.engine._mood_mask = frozenset()
+        rig.engine.update_param("mood", MoodState(descriptors=("x",)))
+        run(rig, 1000)
+        assert len(rig.playback.plays) >= 4
+
+    def test_unknown_current_track_still_gets_a_follow_up(self, rig):
+        """The user played something that is not in the library."""
+        rig.engine._ingest_failed.add("zz")      # ingestion not possible
+        rig.playback.play_track("zz")
+        rig.playback.plays.clear()
+        run(rig, 400)
+        assert rig.engine.get_snapshot().history[1] == "zz"
+        assert len(rig.playback.plays) >= 1
+
+
+class TestServerRequests:
+    def test_param_set_during_a_tick_is_not_lost(self, rig):
+        rig.playback.on_poll = lambda: rig.engine.update_param("temperature", 0.9)
+        run(rig, 5)
+        rig.playback.on_poll = None
+        assert rig.engine.get_snapshot().temperature == 0.9
+        run(rig, 5)
+        assert rig.engine.get_snapshot().temperature == 0.9
+
+    def test_stop_requested_during_a_tick_is_not_lost(self, rig):
+        rig.playback.on_poll = rig.engine.request_stop
+        run(rig, 5)
+        assert rig.engine.get_snapshot().stop_requested
+
+    def test_skip_after_pause_leaves_the_dj_active(self, rig):
+        rig.engine.update_param("dj_active", False)
+        assert rig.engine.skip() is not None
+        assert rig.engine.get_snapshot().dj_active
+        run(rig, 400)                     # the skipped-to track ends
+        assert len(rig.playback.plays) >= 2
+
+    def test_play_on_a_paused_dj_is_followed_by_more_music(self, rig):
+        rig.engine.update_param("dj_active", False)
+        assert rig.engine.play("t20")
+        state = rig.engine.get_snapshot()
+        assert state.dj_active and state.history[-1] == "t20"
+        run(rig, 400)
+        assert len(rig.playback.plays) >= 2
+
+    def test_play_reports_failure(self, rig):
+        rig.playback.play_ok = False
+        assert not rig.engine.play("t20")
+
+    def test_activate_with_no_session_starts_music(self, rig):
+        rig.engine.update_param("dj_active", False)
+        run(rig, 10)
+        rig.playback.drop_session()
+        run(rig, 60)
+        assert rig.playback.plays == []   # paused: stays quiet
+        rig.engine.activate()
+        run(rig, 15)
+        assert len(rig.playback.plays) == 1
+
+    def test_map_click_on_paused_dj(self, rig):
+        rig.engine.update_param("dj_active", False)
+        engine_module.OVERRIDE_PATH.write_text("t15")
+        run(rig, 400)
+        assert rig.playback.plays[0] == "t15"
+        assert len(rig.playback.plays) >= 2
+
+    def test_failing_queued_action_does_not_stop_the_engine(self, rig):
+        rig.engine.enqueue_action(lambda s: 1 / 0)
+        run(rig, 400)
+        assert len(rig.playback.plays) >= 1

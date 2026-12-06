@@ -1,12 +1,16 @@
-"""DJ Engine — single-threaded state owner.
+"""DJ Engine — state owner.
 
-Replaces the 940-line ``DJ`` class.  Owns the ``DJState``, runs the
-poll loop, dispatches commands to effects, and provides thread-safe
-snapshots for the server.
+Owns the ``DJState``, runs the poll loop, dispatches commands to effects,
+and provides thread-safe snapshots for the server.
 
 Threading model:
-  - Engine thread: runs ``run()``, the ONLY writer of ``_state``.
-  - Server thread: reads via ``get_snapshot()`` (lock-protected).
+  - Engine thread: runs ``run()``; each tick holds ``_tick_mutex`` from
+    reading the state to publishing the new one.
+  - Server threads: read via ``get_snapshot()``.  ``update_param`` and
+    ``enqueue_action`` are queued and re-applied by the tick, so they are
+    never lost to a tick in flight.  ``skip()`` and ``new_set()`` still run
+    on the server thread, but under ``_tick_mutex``, so they never
+    interleave with a tick or with each other.
   - UDP listener thread: writes to its own locked field; engine reads
     via ``UDPListener.get_latest()``.
   - Ingestion thread: background ThreadPoolExecutor for on-the-fly
@@ -37,13 +41,13 @@ from albart.core.commands import (
     UpdateOrbitPositionCommand,
 )
 from albart.core.navigation import (
+    PLAY_LEAD_MS,
+    on_activate,
     on_neighbors_found,
-    on_orbit_transit_arrival,
-    on_override,
     on_poll_tick,
     on_track_played,
 )
-from albart.core.orbit_logic import check_arrival, transit_done
+from albart.core.orbit_logic import transit_done
 from albart.core.state import DJState, PlaybackSnapshot
 from albart.effects.broadcast import BroadcastClient
 from albart.effects.database import DatabaseClient
@@ -52,6 +56,8 @@ from albart.effects.udp_listener import UDPListener
 from albart.utils import DATA_DIR
 
 logger = logging.getLogger(__name__)
+
+POLL_INTERVAL_SECONDS = 5.0
 
 OVERRIDE_PATH = DATA_DIR / "dj_override.txt"
 
@@ -94,6 +100,10 @@ class Engine:
             total_tracks=db.get_total_tracks(),
         )
         self._lock = threading.Lock()
+        # Serializes whole read → compute → publish sequences (a tick, a
+        # skip, a new set) so none of them overwrites another's result.
+        self._tick_mutex = threading.RLock()
+        self._stop_event = threading.Event()
         self._rng = np.random.default_rng()
 
         # Derived data (not in state — cached here)
@@ -110,7 +120,13 @@ class Engine:
             max_workers=1, thread_name_prefix="Ingest",
         )
         self._ingestion_futures: dict[str, Future] = {}
+        # Tracks whose ingestion failed this session — not retried, so a
+        # track with no preview does not hammer Spotify/Deezer/iTunes on
+        # every tick for as long as it plays.
+        self._ingest_failed: set[str] = set()
         self._clap_model = None  # lazy-loaded on first ingestion
+        self._clap_lock = threading.Lock()
+        self._display_cache: dict[str, tuple[str | None, str | None]] = {}
 
     # ── Thread-safe interface for the server ──────────────────────────
 
@@ -126,7 +142,13 @@ class Engine:
         return self._state.total_tracks
 
     def update_param(self, name: str, value: Any) -> None:
-        """Thread-safe parameter update from the server."""
+        """Thread-safe parameter update from the server.
+
+        Applied at once so snapshots show it, and also queued: a tick in
+        flight publishes a state computed before this call, and re-applies
+        the queue when it does, so the update is never lost.
+        """
+        self.enqueue_action(lambda s: s.model_copy(update={name: value}))
         with self._lock:
             self._state = self._state.model_copy(update={name: value})
 
@@ -135,18 +157,70 @@ class Engine:
         with self._action_lock:
             self._action_queue.append(action)
 
-    def request_stop(self) -> None:
-        """Signal the engine to stop."""
+    def activate(self) -> None:
+        """Hand control to the DJ and make sure music follows.
+
+        Unlike ``update_param("dj_active", True)``, this arms stall recovery
+        when nothing is playing, so the DJ cannot end up active but silent.
+        """
+        now = time.monotonic()
+        self.enqueue_action(lambda s: on_activate(s, now))
         with self._lock:
-            self._state = self._state.model_copy(update={"stop_requested": True})
+            self._state = on_activate(self._state, now)
+
+    def play(self, track_id: str) -> bool:
+        """Play a specific track now.  Called from server thread.
+
+        Goes through the same override path as a map click, so history,
+        the pending pick and ``dj_active`` are all kept consistent.
+        Returns False if the track could not be started.
+        """
+        from albart.core.navigation import on_override
+        with self._tick_mutex:
+            try:
+                state = self._read_for_update()
+                now = time.monotonic()
+                result = on_override(state, track_id, now)
+                if result.log_message:
+                    logger.info(result.log_message)
+                state = self._execute_commands(result.state, result.commands, None, now)
+                self._publish(state)
+                return bool(state.history) and state.history[-1] == track_id
+            except Exception:
+                logger.exception("Play failed for %s", track_id)
+                return False
+
+    def request_stop(self) -> None:
+        """Signal the engine to stop (wakes the loop immediately)."""
+        self._stop_event.set()
+        self.update_param("stop_requested", True)
 
     def skip(self) -> Optional[str]:
         """Immediately pick the next track and play it.  Called from server thread.
 
         Returns the track_id played, or None on failure.
         """
-        with self._lock:
-            state = self._state
+        with self._tick_mutex:
+            try:
+                return self._skip()
+            except Exception:
+                logger.exception("Skip failed")
+                return None
+
+    def new_set(self) -> Optional[str]:
+        """Force a long hop — pick and play immediately.  Called from server thread.
+
+        Returns the track_id played, or None on failure.
+        """
+        with self._tick_mutex:
+            try:
+                return self._new_set()
+            except Exception:
+                logger.exception("New set failed")
+                return None
+
+    def _skip(self) -> Optional[str]:
+        state = self._read_for_update()
         if not state.history:
             return None
 
@@ -173,8 +247,7 @@ class Engine:
             state = result.state
             state = self._execute_commands(state, result.commands, None, now)
             state = self._check_orbit_arrival(state, next_tid, now)
-            with self._lock:
-                self._state = state
+            self._publish(state)
             track = self._db.get_track(next_tid)
             name = f"{track.title} — {track.artist}" if track else next_tid
             logger.info("▶  SKIP → %s  [played: %d / %d]", name, len(state.played), state.total_tracks)
@@ -229,21 +302,15 @@ class Engine:
         state = self._execute_commands(state, result2.commands, None, now)
         state = self._check_orbit_arrival(state, next_tid, now)
 
-        with self._lock:
-            self._state = state
+        self._publish(state)
 
         track = self._db.get_track(next_tid)
         name = f"{track.title} — {track.artist}" if track else next_tid
         logger.info("▶  SKIP → %s  [played: %d / %d]", name, len(state.played), state.total_tracks)
         return next_tid
 
-    def new_set(self) -> Optional[str]:
-        """Force a long hop — pick and play immediately.  Called from server thread.
-
-        Returns the track_id played, or None on failure.
-        """
-        with self._lock:
-            state = self._state
+    def _new_set(self) -> Optional[str]:
+        state = self._read_for_update()
         if not state.history:
             return None
 
@@ -322,8 +389,7 @@ class Engine:
         state = self._execute_commands(state, result2.commands, None, now)
         state = self._check_orbit_arrival(state, next_tid, now)
 
-        with self._lock:
-            self._state = state
+        self._publish(state)
 
         track = self._db.get_track(next_tid)
         name = f"{track.title} — {track.artist}" if track else next_tid
@@ -344,29 +410,69 @@ class Engine:
 
     def run(self, seed_track_id: Optional[str] = None) -> None:
         """Main engine loop.  Runs in the DJ thread."""
-        self._udp.start()
+        try:
+            self._udp.start()
+        except Exception:
+            logger.exception("Live-audio listener failed to start — continuing without it")
+
+        # A map click left over from an earlier session must not play now.
+        try:
+            OVERRIDE_PATH.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("Could not clear stale override file: %s", e)
 
         # Seed
-        state = self._state
-        state = self._seed(state, seed_track_id)
-        with self._lock:
-            self._state = state
+        with self._tick_mutex:
+            with self._lock:
+                state = self._state
+            try:
+                state = self._seed(state, seed_track_id)
+            except Exception:
+                logger.exception("Seeding failed — waiting for playback to start")
+            self._publish(state)
 
         try:
-            while True:
-                with self._lock:
-                    if self._state.stop_requested:
-                        break
+            while not self._stop_event.is_set():
+                if self._stop_event.wait(self._seconds_until_next_tick()):
+                    break
+                self.tick()
+        except KeyboardInterrupt:
+            pass
+        with self._lock:
+            played = len(self._state.played)
+        logger.info("Engine stopped. Played %d tracks.", played)
 
-                time.sleep(5)
+    def _seconds_until_next_tick(self) -> float:
+        """Normally the poll interval; sooner when a pick is waiting for the
+        current track to end, so the next track starts just before it does
+        instead of up to one poll interval late."""
+        with self._lock:
+            state = self._state
+        pb = state.playback
+        if state.next_pick is None or not pb.is_playing or pb.duration_ms <= 0:
+            return POLL_INTERVAL_SECONDS
+        elapsed_ms = (time.monotonic() - pb.snapshot_time) * 1000.0
+        remaining_ms = pb.duration_ms - pb.progress_ms - elapsed_ms
+        # Wake when a little less than PLAY_LEAD_MS remains.
+        until_lead = (remaining_ms - (PLAY_LEAD_MS - 500)) / 1000.0
+        return max(0.5, min(POLL_INTERVAL_SECONDS, until_lead))
 
-                # Re-read state after sleep — skip() and new_set() may
-                # have updated it from the server thread during the wait.
-                with self._lock:
-                    state = self._state
+    def tick(self) -> None:
+        """One poll cycle: gather inputs → pure logic → effects → publish.
 
+        Never raises.  An exception anywhere in the cycle is logged and the
+        state reached so far is published, so one bad tick (a database
+        blip, a failed model load) cannot end the DJ.
+        """
+        with self._tick_mutex:
+            with self._lock:
+                state = self._state
+            try:
                 # Process queued actions from the server
-                state = self._drain_actions(state)
+                state = self._apply_queued(state)
+                if state.stop_requested:
+                    return
+                self._target_embeddings.clear()
 
                 # Gather external inputs
                 playback = self._playback.poll_playback()
@@ -382,6 +488,8 @@ class Engine:
                     override_tid=override,
                     has_live_emb=live_emb is not None,
                 )
+                if result.log_message:
+                    logger.info(result.log_message)
 
                 # Execute commands
                 state = result.state
@@ -400,16 +508,31 @@ class Engine:
 
                 # Check completed ingestion futures
                 state = self._check_ingestion_completions(state)
+            except Exception:
+                logger.exception("Engine tick failed — continuing")
+            finally:
+                self._publish(state)
 
-                if result.log_message:
-                    logger.info(result.log_message)
+    def _read_for_update(self) -> DJState:
+        """Current state with everything queued by server threads applied.
 
-                # Publish state
-                with self._lock:
-                    self._state = state
+        Start any read → compute → publish sequence from this, so an
+        earlier queued update (e.g. a pause) cannot be re-applied on top
+        of a later decision (e.g. the skip that reactivates the DJ).
+        """
+        with self._lock:
+            state = self._state
+        return self._apply_queued(state)
 
-        except KeyboardInterrupt:
-            logger.info("Engine stopped. Played %d tracks.", len(state.played))
+    def _publish(self, state: DJState) -> None:
+        """Publish a newly computed state.
+
+        Re-applies anything queued by server threads while it was being
+        computed, so their updates are not overwritten.
+        """
+        state = self._apply_queued(state)
+        with self._lock:
+            self._state = state
 
     # ── Seeding ──────────────────────────────────────────────────────
 
@@ -454,24 +577,18 @@ class Engine:
         # if no Spotify device is available (e.g. after sleep/wake).
         # The engine loop will keep polling and the user can start
         # manually from the UI.
-        with self._db._conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT track_id FROM tracks WHERE umap_25d IS NOT NULL "
-                    "ORDER BY random() LIMIT 1"
-                )
-                row = cur.fetchone()
-                if row:
-                    seed_track_id = row[0]
-                    success = self._playback.play_track(seed_track_id)
-                    if success:
-                        state = state.model_copy(update={
-                            "played": state.played | {seed_track_id},
-                            "history": (*state.history, seed_track_id),
-                            "last_hop_time": time.monotonic(),
-                        })
-                    else:
-                        logger.info("No Spotify device available — waiting for user to start")
+        seed_track_id = self._db.random_track_id()
+        if seed_track_id:
+            if self._playback.play_track(seed_track_id):
+                now = time.monotonic()
+                state = state.model_copy(update={
+                    "played": state.played | {seed_track_id},
+                    "history": (*state.history, seed_track_id),
+                    "last_hop_time": now,
+                    "last_play_time": now,
+                })
+            else:
+                logger.info("No Spotify device available — waiting for user to start")
         return state
 
     # ── Command execution ────────────────────────────────────────────
@@ -492,8 +609,8 @@ class Engine:
                     state = result.state
 
                     # Log
-                    track = self._db.get_track(cmd.track_id)
-                    name = f"{track.title} — {track.artist}" if track else cmd.track_id
+                    title, artist = self._get_track_display(cmd.track_id)
+                    name = f"{title} — {artist}" if title else cmd.track_id
                     if result.log_message:
                         logger.info(
                             "▶  %s  [played: %d / %d] ═══ %s",
@@ -525,35 +642,11 @@ class Engine:
                 state = self._execute_long_hop(state, cmd, live_emb, now)
 
             elif isinstance(cmd, BroadcastToMapCommand):
-                last_tid = state.history[-1] if state.history else None
-                if last_tid:
-                    if state.mode == "roomear" and live_emb is not None:
-                        # In roomear mode, always send live audio embedding
-                        self._broadcast.broadcast_raw(live_emb, last_tid)
-                    else:
-                        known = self._db.get_embedding_25d(last_tid) is not None
-                        if known:
-                            self._broadcast.broadcast_track(cmd.track_id, self._db)
-                        else:
-                            # Unknown track: broadcast metadata immediately.
-                            # Use live audio embedding if available, otherwise
-                            # use the previous track's stored embedding so
-                            # MapView holds position while showing the new label.
-                            title, artist = self._get_track_display(last_tid)
-                            if live_emb is not None:
-                                self._broadcast.broadcast_raw(
-                                    live_emb, last_tid,
-                                    title=title, artist=artist,
-                                )
-                            else:
-                                prev_tid = self._last_known_broadcast_tid(state)
-                                if prev_tid:
-                                    emb = self._db.get_embedding_512(prev_tid)
-                                    if emb is not None:
-                                        self._broadcast.broadcast_raw(
-                                            emb, last_tid,
-                                            title=title, artist=artist,
-                                        )
+                # The map is a display: nothing here may disturb playback.
+                try:
+                    self._broadcast_to_map(state, live_emb)
+                except Exception as e:
+                    logger.warning("Map broadcast failed: %s", e)
 
             elif isinstance(cmd, ResumePlaybackCommand):
                 self._playback.resume()
@@ -570,6 +663,48 @@ class Engine:
 
         return state
 
+    def _broadcast_to_map(self, state: DJState, live_emb: Optional[np.ndarray]) -> None:
+        """Send the current track (``history[-1]``) to the map display."""
+        last_tid = state.history[-1] if state.history else None
+        if not last_tid:
+            return
+        if state.mode == "roomear" and live_emb is not None:
+            # In roomear mode, always send live audio embedding
+            self._broadcast.broadcast_raw(live_emb, last_tid)
+            return
+        if self._db.get_embedding_25d(last_tid) is not None:
+            self._broadcast.broadcast_track(last_tid, self._db)
+            return
+        # Unknown track: broadcast metadata immediately.  Use live audio
+        # embedding if available, otherwise the previous track's stored
+        # embedding so MapView holds position while showing the new label.
+        title, artist = self._get_track_display(last_tid)
+        if live_emb is not None:
+            self._broadcast.broadcast_raw(live_emb, last_tid, title=title, artist=artist)
+            return
+        prev_tid = self._last_known_broadcast_tid(state)
+        if prev_tid:
+            emb = self._db.get_embedding_512(prev_tid)
+            if emb is not None:
+                self._broadcast.broadcast_raw(emb, last_tid, title=title, artist=artist)
+
+    def _fallback_target(self, state: DJState) -> Optional[np.ndarray]:
+        """A place to navigate from when the current track has no embedding
+        (a track the user played that is not in the library and could not
+        be ingested).  Without one, no next track could ever be picked."""
+        for tid in reversed(state.history[-50:]):
+            emb = self._db.get_embedding_25d(tid)
+            if emb is not None:
+                logger.warning(
+                    "Current track has no embedding — navigating from %s instead", tid)
+                return emb
+        tid = self._db.random_track_id()
+        if tid is not None:
+            logger.warning(
+                "No recent track has an embedding — navigating from a random track")
+            return self._db.get_embedding_25d(tid)
+        return None
+
     def _execute_find_neighbors(
         self,
         state: DJState,
@@ -580,7 +715,7 @@ class Engine:
         """Execute a neighbor search and feed results to logic."""
         # Resolve the query embedding
         if cmd.use_target_embedding and cmd.use_target_embedding in self._target_embeddings:
-            target = self._target_embeddings.pop(cmd.use_target_embedding)
+            target = self._target_embeddings[cmd.use_target_embedding]
         elif cmd.target_track_id:
             target = self._db.get_embedding_25d(cmd.target_track_id)
             if target is None:
@@ -597,8 +732,11 @@ class Engine:
             target = self._projector.project(live_emb)
             logger.info("Using roomear live embedding for neighbor search")
 
+        if target is None and cmd.hop_type == "normal":
+            target = self._fallback_target(state)
+
         if target is None:
-            logger.debug("No embedding available for neighbor search")
+            logger.warning("No embedding available for neighbor search (%s)", cmd.hop_type)
             return state
 
         # All navigation uses 25D
@@ -616,6 +754,7 @@ class Engine:
         # Feed back to logic
         result = on_neighbors_found(
             state, candidates, track_artists, cmd.hop_type, now, self._rng,
+            query=cmd,
         )
         state = result.state
         if result.log_message:
@@ -665,30 +804,22 @@ class Engine:
                 dist_origin_to_anchor, dist_target_to_anchor,
             )
 
-        # Exclude all anchor tracks from transit candidates
+        # Search around the interpolated point, excluding all anchor tracks.
+        # Goes through the normal neighbour path so an empty result is
+        # widened (play history, then mood) instead of silently dropped.
         anchor_ids = frozenset(
             a.track_id for a in state.orbit.anchors
         ) if state.orbit else frozenset()
-        exclude = state.played | anchor_ids
-
-        # Query neighbors in 25D, excluding anchors
-        candidates = self._db.find_neighbors_25d(
-            target, 100, exclude,
-            self._mood_mask if state.mood.descriptors else None,
+        self._target_embeddings[cmd.result_key] = target
+        query = FindNeighborsCommand(
+            use_target_embedding=cmd.result_key,
+            space="25d",
+            k=100,
+            exclude_played=state.played | anchor_ids,
+            mood_mask_active=bool(state.mood.descriptors),
+            hop_type="orbit_transit",
         )
-        if not candidates:
-            return state
-
-        cand_ids_t = [c[0] for c in candidates]
-        recent_ids_t = list(state.history[-8:])
-        track_artists = self._db.get_artists_for_tracks(cand_ids_t + recent_ids_t)
-        result = on_neighbors_found(
-            state, candidates, track_artists, "orbit_transit", now, self._rng,
-        )
-        state = result.state
-        if result.log_message:
-            logger.info(result.log_message)
-        return self._execute_commands(state, result.commands, live_emb, now)
+        return self._execute_find_neighbors(state, query, live_emb, now)
 
     def _execute_long_hop(
         self,
@@ -841,13 +972,26 @@ class Engine:
     # ── Track ingestion ────────────────────────────────────────────
 
     def _get_clap_model(self) -> tuple:
-        """Lazy-load CLAP model for ingestion (heavy, ~300MB)."""
-        if self._clap_model is None:
-            from albart.pipeline.embedder import load_model
-            model, processor, device = load_model(allow_mps=True)
-            self._clap_model = (model, processor, device)
-            logger.info("CLAP model loaded for ingestion (device=%s)", device)
-        return self._clap_model
+        """Lazy-load CLAP model for ingestion (heavy, ~300MB).
+
+        Called on the ingestion worker thread, never on the poll loop.
+        """
+        with self._clap_lock:
+            if self._clap_model is None:
+                from albart.pipeline.embedder import load_model
+                model, processor, device = load_model(allow_mps=True)
+                self._clap_model = (model, processor, device)
+                logger.info("CLAP model loaded for ingestion (device=%s)", device)
+            return self._clap_model
+
+    def _ingest_worker(self, track_id: str, sp) -> bool:
+        """Runs on the ingestion thread: load the model if needed, ingest."""
+        from albart.effects.ingest import ingest_track
+        clap_model, clap_processor, clap_device = self._get_clap_model()
+        return ingest_track(
+            track_id, sp, self._db, self._projector,
+            clap_model, clap_processor, clap_device, self._norm_target,
+        )
 
     def _start_ingestion(self, state: DJState, track_id: str) -> DJState:
         """Launch background ingestion if not already running for this track."""
@@ -855,31 +999,21 @@ class Engine:
             return state
         if track_id in state.ingesting_tracks:
             return state
+        if track_id in self._ingest_failed:
+            return state
         # Skip if already in database with embedding
         if self._db.get_embedding_25d(track_id) is not None:
             return state
 
-        from albart.effects.ingest import ingest_track
-
-        clap_model, clap_processor, clap_device = self._get_clap_model()
         # Pass the raw Spotify client for ingestion (needs sp.track() for
         # metadata + preview URL).  Non-Spotify backends would implement
         # their own ingestion pipeline.
         sp = getattr(self._playback, "sp", None)
         if sp is None:
             logger.warning("Ingestion not supported for this playback backend")
+            self._ingest_failed.add(track_id)
             return state
-        future = self._ingestion_executor.submit(
-            ingest_track,
-            track_id,
-            sp,
-            self._db,
-            self._projector,
-            clap_model,
-            clap_processor,
-            clap_device,
-            self._norm_target,
-        )
+        future = self._ingestion_executor.submit(self._ingest_worker, track_id, sp)
         self._ingestion_futures[track_id] = future
         state = state.model_copy(update={
             "ingesting_tracks": state.ingesting_tracks | {track_id},
@@ -894,15 +1028,20 @@ class Engine:
             if future.done():
                 try:
                     success = future.result()
-                    if success:
-                        logger.info("Ingestion complete: %s", tid)
-                        state = state.model_copy(update={
-                            "total_tracks": self._db.get_total_tracks(),
-                        })
-                    else:
-                        logger.warning("Ingestion returned False for %s", tid)
                 except Exception as e:
                     logger.error("Ingestion failed for %s: %s", tid, e)
+                    success = False
+                if success and self._db.get_embedding_25d(tid) is not None:
+                    logger.info("Ingestion complete: %s", tid)
+                    state = state.model_copy(update={
+                        "total_tracks": self._db.get_total_tracks(),
+                    })
+                else:
+                    # Not retried this session (see _ingest_failed).
+                    logger.warning(
+                        "Could not ingest %s — it will play, but the DJ "
+                        "navigates from the previous track", tid)
+                    self._ingest_failed.add(tid)
                 completed.append(tid)
         for tid in completed:
             del self._ingestion_futures[tid]
@@ -919,9 +1058,7 @@ class Engine:
         tid = pb.current_track_id
         if tid in state.ingesting_tracks:
             return state
-        if tid in self._ingestion_futures:
-            return state
-        if self._db.get_embedding_25d(tid) is not None:
+        if tid in self._ingestion_futures or tid in self._ingest_failed:
             return state
         return self._start_ingestion(state, tid)
 
@@ -936,8 +1073,6 @@ class Engine:
 
     def _get_track_display(self, track_id: str) -> tuple[str | None, str | None]:
         """Get display title/artist for a track, from cache/DB/Spotify API."""
-        if not hasattr(self, "_display_cache"):
-            self._display_cache: dict[str, tuple[str | None, str | None]] = {}
         if track_id in self._display_cache:
             return self._display_cache[track_id]
         # Try database first (fast, works for known tracks)
@@ -961,20 +1096,23 @@ class Engine:
                 tid = OVERRIDE_PATH.read_text().strip()
                 OVERRIDE_PATH.unlink()
                 if tid:
-                    emb = self._db.get_embedding_512(tid)
-                    if emb is not None:
+                    # Navigation happens in 25D: a track without that
+                    # embedding could be played but not navigated from.
+                    if self._db.get_embedding_25d(tid) is not None:
                         return tid
-            except Exception:
-                pass
+                    logger.warning("Map click ignored — %s is not navigable", tid)
+            except Exception as e:
+                logger.warning("Could not read map-click override: %s", e)
         return None
 
-    def _drain_actions(self, state: DJState) -> DJState:
-        """Process queued actions from the server."""
+    def _apply_queued(self, state: DJState) -> DJState:
+        """Apply and clear the actions queued by server threads."""
         with self._action_lock:
             actions = list(self._action_queue)
             self._action_queue.clear()
         for action in actions:
-            state = action(state)
-        with self._lock:
-            self._state = state
+            try:
+                state = action(state)
+            except Exception:
+                logger.exception("Queued action failed — skipped")
         return state

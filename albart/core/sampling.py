@@ -41,6 +41,8 @@ def select_from_candidates(
     Returns:
         Selected track_id, or None if candidates is empty.
     """
+    # A non-finite distance (corrupt embedding) must not poison the weights.
+    candidates = [c for c in candidates if np.isfinite(c[1])]
     if not candidates:
         return None
 

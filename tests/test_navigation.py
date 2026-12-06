@@ -95,7 +95,8 @@ class TestOnPollTick:
         state = on_poll_tick(state, PlaybackSnapshot(), now=1000.0).state
         result = on_poll_tick(state, PlaybackSnapshot(), now=1020.0)
         assert PlayTrackCommand(track_id="track_2") in result.commands
-        assert result.state.next_pick is None
+        # The pick stays pending until the play succeeds, so it is retried.
+        assert result.state.next_pick == "track_2"
         assert result.state.idle_since == 1020.0  # paces the next retry
 
     def test_vanished_playback_picks_when_nothing_pending(self, playing_state):
@@ -149,7 +150,8 @@ class TestOnPollTick:
         play_cmds = [c for c in result.commands if isinstance(c, PlayTrackCommand)]
         assert len(play_cmds) == 1
         assert play_cmds[0].track_id == "track_2"
-        assert result.state.next_pick is None
+        # Cleared by on_track_played once the play has succeeded.
+        assert result.state.next_pick == "track_2"
 
     def test_normal_pick_near_song_end(self, playing_state):
         """Should initiate pick when remaining < 8s and no pending pick."""
@@ -215,7 +217,9 @@ class TestOnNeighborsFound:
         result = on_neighbors_found(
             playing_state, [], {}, "normal", 1000.0, rng,
         )
-        assert result.state.played == frozenset()
+        # Only the recent history is kept, so the current track cannot be
+        # picked straight back.
+        assert result.state.played == frozenset({"track_1"})
         assert result.state.next_pick is None
 
     def test_orbit_no_candidates_doesnt_reset(self, rng):

@@ -51,6 +51,9 @@ class FindNeighborsCommand(BaseModel, frozen=True):
     hop_type: str = "normal"                         # "normal", "LONG", "orbit_dwell", "orbit_transit"
     # For orbit transit / long hop: pre-computed 512D target key
     use_target_embedding: str | None = None          # engine cache key
+    # How far the search has been widened after coming back empty:
+    # 0 = as asked, 1 = play history forgotten, 2 = mood filter ignored.
+    relax: int = 0
 
 
 class ComputeTransitTargetCommand(BaseModel, frozen=True):

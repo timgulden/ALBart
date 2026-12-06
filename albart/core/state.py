@@ -39,6 +39,9 @@ class PlaybackSnapshot(BaseModel, frozen=True):
     is_playing: bool = False
     volume: int = -1             # -1 = unknown
     current_track_id: str | None = None
+    # False when the poll itself failed (network error, timeout).  Such a
+    # snapshot carries no information: it does NOT mean playback stopped.
+    ok: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -122,9 +125,12 @@ class DJState(BaseModel, frozen=True):
 
     # ── Timing ───────────────────────────────────────────────────────
     last_hop_time: float = 0.0             # monotonic seconds
-    # Set while Spotify reports no playback session at all (not a pause).
-    idle_since: float | None = None        # when playback vanished / last retry
-    idle_was_playing: bool = False         # it vanished mid-play → recover
+    last_play_time: float = 0.0            # when the DJ last started a track
+    # Set while playback is stalled: Spotify reports no session at all, or
+    # sits stopped at the start of a finished track.  (A user pause
+    # mid-track is not a stall.)
+    idle_since: float | None = None        # when the stall was seen / last retry
+    idle_was_playing: bool = False         # it stopped on its own → recover
 
     # ── Pending-pick state machine ───────────────────────────────────
     next_pick: str | None = None           # picked but not yet played
