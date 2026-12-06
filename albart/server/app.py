@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import sys
 import atexit
@@ -30,9 +31,9 @@ for _name in ("albart", "albart.engine", "albart.server", "albart.effects"):
     logging.getLogger(_name).setLevel(logging.INFO)
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from albart.core.mood import clear_mood, parse_mood_descriptors, update_mood
 from albart.core.orbit_logic import (
@@ -94,9 +95,29 @@ app = FastAPI(title="ALBart DJ", version="2.0")
 # The API has no authentication, so only pages served from this machine may
 # call it.  With a wildcard, any web page open in a browser here could drive
 # the DJ, start processes and spend Anthropic credit.
+LOCAL_ORIGIN = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+_LOCAL_ORIGIN_RE = re.compile(LOCAL_ORIGIN)
+
+
+@app.middleware("http")
+async def _reject_foreign_origins(request: Request, call_next):
+    """Refuse requests sent by pages from other sites.
+
+    CORS headers only stop a foreign page from *reading* a response; a
+    body-less POST (pause, stop, skip) would still be executed.  Browsers
+    always send ``Origin`` on cross-site requests, so check it here.
+    Non-browser clients (curl, MapView) send none and are unaffected.
+    """
+    origin = request.headers.get("origin")
+    if origin and not _LOCAL_ORIGIN_RE.match(origin):
+        logger.warning("Rejected %s %s from origin %s", request.method, request.url.path, origin)
+        return JSONResponse({"error": "Origin not allowed"}, status_code=403)
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_origin_regex=LOCAL_ORIGIN,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -308,8 +329,10 @@ def pause_session() -> dict:
     """Pause playback and stop the DJ from picking new tracks."""
     if _engine is None:
         return {"error": "No active session"}
+    was_playing = _engine.get_snapshot().playback.is_playing
     _engine.update_param("dj_active", False)
-    if not _engine.playback.pause():
+    # Spotify rejects a pause when already paused; that is not a failure.
+    if not _engine.playback.pause() and was_playing:
         logger.warning("DJ paused, but Spotify did not accept the pause")
         return {"status": "paused", "warning": "Spotify did not pause — it will stop after this track"}
     logger.info("DJ paused")
@@ -321,7 +344,10 @@ def resume_session() -> dict:
     """Resume playback and re-activate the DJ."""
     if _engine is None:
         return {"error": "No active session"}
-    resumed = _engine.playback.resume()
+    # Spotify rejects a resume while already playing (e.g. coming back from
+    # "Spotify Control"); that is not a failure.
+    was_playing = _engine.get_snapshot().playback.is_playing
+    resumed = _engine.playback.resume() or was_playing
     # activate() also arms recovery: if nothing is playing (the device
     # slept during the pause), the engine starts a track itself.
     _engine.activate()
@@ -570,7 +596,7 @@ def play_now(track_id: str) -> dict:
     if _engine is None:
         return {"error": "No active session"}
     if _engine.db.get_embedding_25d(track_id) is None:
-        return {"error": "Track not in library"}
+        return {"error": "Track is not on the DJ's map yet (no 25D embedding)"}
     if not _engine.play(track_id):
         return {"error": "Spotify could not start the track (no active device?)"}
     track = _engine.db.get_track(track_id)
@@ -583,7 +609,7 @@ def queue_next(track_id: str) -> dict:
     if _engine is None:
         return {"error": "No active session"}
     if _engine.db.get_embedding_25d(track_id) is None:
-        return {"error": "Track not in library"}
+        return {"error": "Track is not on the DJ's map yet (no 25D embedding)"}
     if not _engine.get_snapshot().dj_active:
         return {"error": "The DJ is paused — press Resume first, or use Now"}
 
@@ -818,11 +844,13 @@ def clear_orbit() -> dict:
     def _clear(state: DJState) -> DJState:
         # Drop the orbit's pending pick and labels with it, so the next
         # ordinary track is not labelled as an orbit step.
+        # A track the user queued with "Next" is not the orbit's and stays.
+        keep = not state.orbit_picked
         return state.model_copy(update={
             "orbit": None,
-            "next_pick": None,
-            "monitored_track": None,
-            "pending_hop_type": None,
+            "next_pick": state.next_pick if keep else None,
+            "monitored_track": state.monitored_track if keep else None,
+            "pending_hop_type": state.pending_hop_type if keep else None,
             "orbit_picked": False,
             "last_hop_time": time.monotonic(),
         })

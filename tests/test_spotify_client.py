@@ -88,6 +88,19 @@ class TestPollPlayback:
         assert client._relink["device_id"] == "dev9"
 
 
+class TestFailedPoll:
+    def test_failed_poll_is_no_information_not_stopped(self):
+        class Broken(FakeSp):
+            def current_playback(self):
+                raise ConnectionError("reset by peer")
+
+        snap = SpotifyClient(sp=Broken()).poll_playback()
+        assert snap.ok is False
+
+    def test_successful_empty_poll_is_information(self):
+        assert SpotifyClient(sp=FakeSp(None)).poll_playback().ok is True
+
+
 class TestCanonicalId:
     def test_relinked_track_maps_back_to_requested(self):
         sp = FakeSp(

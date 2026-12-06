@@ -126,7 +126,27 @@ CREATE INDEX IF NOT EXISTS idx_tracks_embedding_status
 # a mood region away from the target therefore yields too few rows — or
 # none at all — however large the LIMIT.  ``strict_order`` (pgvector ≥ 0.8)
 # keeps scanning until the LIMIT is met, in exact distance order.
-SET_EF_SEARCH = "SET hnsw.ef_search = 100; SET hnsw.iterative_scan = strict_order;"
+SET_EF_SEARCH = "SET hnsw.ef_search = 100"
+SET_ITERATIVE_SCAN = "SET hnsw.iterative_scan = strict_order"
+
+# Set to False the first time the server rejects the setting (pgvector < 0.8),
+# so an old extension degrades neighbour search instead of failing every query.
+_iterative_scan = {"supported": True}
+
+
+def _set_iterative_scan(conn) -> None:
+    """Enable iterative HNSW scans where the server supports them."""
+    if not _iterative_scan["supported"]:
+        return
+    try:
+        conn.cursor().execute(SET_ITERATIVE_SCAN)
+    except psycopg2.Error as e:
+        conn.rollback()
+        _iterative_scan["supported"] = False
+        logger.warning(
+            "pgvector does not support hnsw.iterative_scan (needs >= 0.8): "
+            "neighbour searches may return too few tracks (%s)", str(e).strip())
+        conn.cursor().execute(SET_EF_SEARCH)
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +170,7 @@ class DatabaseClient:
         try:
             register_vector(conn)
             conn.cursor().execute(SET_EF_SEARCH)
+            _set_iterative_scan(conn)
             yield conn
             conn.commit()
         except Exception:

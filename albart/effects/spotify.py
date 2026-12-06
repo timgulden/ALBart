@@ -104,8 +104,9 @@ class SpotifyClient:
                 volume=volume,
             )
         except Exception as e:
+            # A failed poll is "no information", not "playback stopped".
             logger.warning("Spotify poll error: %s", e)
-            return PlaybackSnapshot(snapshot_time=time.monotonic())
+            return PlaybackSnapshot(snapshot_time=time.monotonic(), ok=False)
 
     def _canonical_id(self, item: dict) -> Optional[str]:
         """Map the track ID Spotify reports back to the ID we asked for.

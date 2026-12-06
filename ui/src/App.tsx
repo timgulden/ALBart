@@ -117,6 +117,7 @@ function App() {
   const moodTouched = useRef(false)   // user has edited the mood editor in this page
   const orbitTouched = useRef(false)
   const orbitAppliedAt = useRef(0)    // an applied orbit takes one engine tick to show up
+  const orbitAppliedList = useRef<string[]>([])  // the editor contents the running orbit came from
   const volumeTimer = useRef<number | undefined>(undefined)
   const moodDescRef = useRef<string[]>([])
   const orbitDescRef = useRef<string[]>([])
@@ -194,7 +195,9 @@ function App() {
               }
             }
             // Sliders follow the server unless the user just moved them.
-            if (Date.now() > paramSentAt.current + 5000) {
+            // With no session the server only reports defaults; keep what
+            // the user chose so Start can send it.
+            if (data.playing && Date.now() > paramSentAt.current + 5000) {
               setTemperature(data.temperature)
               setSetDist(data.set_distance)
             }
@@ -214,11 +217,12 @@ function App() {
             const localOrbit = cleanList(orbitDescRef.current)
             if (localOrbit.length === 0 && !orbitTouched.current && serverOrbit.length > 0) {
               setOrbitDescriptions(serverOrbit)
+              orbitAppliedList.current = serverOrbit
               setOrbitApplied(true)
             } else if (Date.now() > orbitAppliedAt.current + 8000) {
-              setOrbitApplied(
-                serverOrbit.length > 0 && serverOrbit.every(d => localOrbit.includes(d)),
-              )
+              // "Active" only while the editor still holds what was applied,
+              // so any edit (added, removed or reordered line) can be applied.
+              setOrbitApplied(serverOrbit.length > 0 && sameList(localOrbit, orbitAppliedList.current))
             }
           }
           if (active && systemRes.ok) {
@@ -270,14 +274,16 @@ function App() {
   const updateTemperature = useCallback(async (t: number) => {
     setTemperature(t)
     paramSentAt.current = Date.now()
+    if (!status?.playing) return   // no session yet: Start sends it
     await api('/temperature', jsonBody('PUT', { temperature: t }))
-  }, [api])
+  }, [api, status?.playing])
 
   const updateSetDist = useCallback(async (d: number) => {
     setSetDist(d)
     paramSentAt.current = Date.now()
+    if (!status?.playing) return
     await api('/set_distance', jsonBody('PUT', { set_distance: d }))
-  }, [api])
+  }, [api, status?.playing])
 
   const interpretMood = useCallback(async () => {
     if (!mood.trim()) return
@@ -426,6 +432,7 @@ function App() {
         setError(data.error)
       } else {
         orbitAppliedAt.current = Date.now()
+        orbitAppliedList.current = cleanList(orbitDescriptions)
         setOrbitApplied(true)
       }
     } catch {

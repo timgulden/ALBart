@@ -113,3 +113,33 @@ def test_cors_allows_local_ui_only(rig):
     assert ok.headers.get("access-control-allow-origin") == "http://localhost:5173"
     bad = rig.client.get("/api/status", headers={"Origin": "https://evil.example"})
     assert "access-control-allow-origin" not in bad.headers
+
+
+def test_foreign_page_cannot_drive_the_dj(rig):
+    """CORS alone would still execute a body-less POST from another site."""
+    bad = rig.client.post("/api/pause", headers={"Origin": "https://evil.example"})
+    assert bad.status_code == 403
+    assert rig.engine.get_snapshot().dj_active
+    ok = rig.client.post("/api/pause", headers={"Origin": "http://127.0.0.1:5173"})
+    assert ok.status_code == 200
+    assert not rig.engine.get_snapshot().dj_active
+    assert rig.client.post("/api/resume").status_code == 200   # no Origin: curl, MapView
+
+
+def test_resume_from_spotify_control_gives_no_false_warning(rig):
+    """Music is playing; Spotify would reject a resume, which is fine."""
+    run(rig, 5)
+    rig.client.put("/api/dj_active", json={"dj_active": False})
+    rig.playback.play_ok = False
+    body = rig.client.post("/api/resume").json()
+    assert "warning" not in body
+    assert rig.engine.get_snapshot().dj_active
+
+
+def test_clear_orbit_keeps_a_track_the_user_queued(rig):
+    rig.client.post("/api/queue/t12")
+    run(rig, 5)
+    assert rig.engine.get_snapshot().next_pick == "t12"
+    rig.client.delete("/api/orbit")
+    run(rig, 5)
+    assert rig.engine.get_snapshot().next_pick == "t12"
