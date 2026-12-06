@@ -403,8 +403,11 @@ class Engine:
 
     # ── Main loop ────────────────────────────────────────────────────
 
-    def run(self, seed_track_id: Optional[str] = None) -> None:
-        """Main engine loop.  Runs in the DJ thread."""
+    def run(self, seed_track_id: Optional[str] = None, autoplay: bool = True) -> None:
+        """Main engine loop.  Runs in the DJ thread.
+
+        ``autoplay=False`` (server auto-start) never starts music by itself.
+        """
         try:
             self._udp.start()
         except Exception:
@@ -421,7 +424,7 @@ class Engine:
             with self._lock:
                 state = self._state
             try:
-                state = self._seed(state, seed_track_id)
+                state = self._seed(state, seed_track_id, autoplay)
             except Exception:
                 logger.exception("Seeding failed — waiting for playback to start")
             self._publish(state)
@@ -543,60 +546,76 @@ class Engine:
 
     # ── Seeding ──────────────────────────────────────────────────────
 
-    def _seed(self, state: DJState, seed_track_id: Optional[str]) -> DJState:
-        """Initialize the first track."""
+    def _seed(
+        self,
+        state: DJState,
+        seed_track_id: Optional[str] = None,
+        autoplay: bool = True,
+    ) -> DJState:
+        """Decide where the session starts.
+
+        * An explicit seed (asked for by the user, or the first orbit
+          anchor) is played, unless it is already what is playing.
+        * With no seed, continue from whatever Spotify is playing.
+        * With nothing playing: ``autoplay`` (the user pressed Start)
+          starts a random track; otherwise (the server came up by itself)
+          the DJ does not start music on its own — a paused track is
+          adopted with the DJ paused, and an idle Spotify is waited for.
+        """
         if seed_track_id is None and state.orbit is not None:
-            # Orbit active — seed with the first anchor track
             anchor_tid = state.orbit.anchors[state.orbit.current_index].track_id
             if anchor_tid:
                 seed_track_id = anchor_tid
                 logger.info("Seeding from orbit anchor: %s", seed_track_id)
 
-        if seed_track_id is None:
-            # Check what Spotify is currently playing
-            pb = self._playback.poll_playback()
-            if pb.current_track_id and pb.is_playing:
-                seed_track_id = pb.current_track_id
+        pb = self._playback.poll_playback()
+        now = time.monotonic()
 
         if seed_track_id is not None:
-            emb = self._db.get_embedding_25d(seed_track_id)
-            if emb is not None:
-                # Known track — continue without interrupting
-                logger.info("Continuing from: %s", seed_track_id)
-                state = state.model_copy(update={
-                    "played": state.played | {seed_track_id},
-                    "history": (*state.history, seed_track_id),
-                    "last_hop_time": time.monotonic(),
-                })
+            if pb.current_track_id == seed_track_id and pb.is_playing:
+                return self._adopt(state, seed_track_id, now)
+            if self._db.get_embedding_25d(seed_track_id) is None:
+                logger.warning("Seed %s is not on the map — ignoring it", seed_track_id)
+            elif self._playback.play_track(seed_track_id):
+                state, _ = self._record_play(state, seed_track_id, now, None, "SEED → ")
                 return state
             else:
-                # Unknown track — ingest in background, let it finish playing
-                logger.info("Current track not in library — ingesting in background")
-                state = state.model_copy(update={
-                    "history": (*state.history, seed_track_id),
-                    "played": state.played | {seed_track_id},
-                    "last_hop_time": time.monotonic(),
-                })
-                self._start_ingestion(state, seed_track_id)
-                return state
+                logger.warning("Could not start seed %s (no active device?)", seed_track_id)
+                if not pb.is_playing:
+                    return state
 
-        # Nothing playing — try to pick a random track, but don't fail
-        # if no Spotify device is available (e.g. after sleep/wake).
-        # The engine loop will keep polling and the user can start
-        # manually from the UI.
+        if pb.current_track_id and pb.is_playing:
+            return self._adopt(state, pb.current_track_id, now)
+
+        if not autoplay:
+            if pb.current_track_id:
+                logger.info("Spotify is paused — the DJ starts paused; press Resume to carry on")
+                state = self._adopt(state, pb.current_track_id, now)
+                return state.model_copy(update={"dj_active": False, "playback": pb})
+            logger.info("Nothing is playing — waiting for playback to start")
+            return state
+
+        # The user asked for a session with nothing playing: start somewhere.
         seed_track_id = self._db.random_track_id()
         if seed_track_id:
             if self._playback.play_track(seed_track_id):
-                now = time.monotonic()
-                state = state.model_copy(update={
-                    "played": state.played | {seed_track_id},
-                    "history": (*state.history, seed_track_id),
-                    "last_hop_time": now,
-                    "last_play_time": now,
-                })
+                state, _ = self._record_play(state, seed_track_id, now, None, "SEED → ")
             else:
                 logger.info("No Spotify device available — waiting for user to start")
         return state
+
+    def _adopt(self, state: DJState, track_id: str, now: float) -> DJState:
+        """Take a track Spotify already has as the current position."""
+        if self._db.get_embedding_25d(track_id) is not None:
+            logger.info("Continuing from: %s", track_id)
+        else:
+            logger.info("Current track not in library — ingesting in background")
+            self._start_ingestion(state, track_id)
+        return state.model_copy(update={
+            "played": state.played | {track_id},
+            "history": (*state.history, track_id),
+            "last_hop_time": now,
+        })
 
     # ── Command execution ────────────────────────────────────────────
 

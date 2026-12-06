@@ -150,9 +150,9 @@ def _track_info(db: DatabaseClient, tid: str, set_starts: tuple = ()) -> TrackIn
     )
 
 
-def _run_engine(engine: Engine, seed: Optional[str]) -> None:
+def _run_engine(engine: Engine, seed: Optional[str], autoplay: bool = True) -> None:
     try:
-        engine.run(seed_track_id=seed)
+        engine.run(seed_track_id=seed, autoplay=autoplay)
     except Exception:
         logger.exception("Engine loop ended with an error")
 
@@ -270,13 +270,21 @@ def start_session(req: StartRequest) -> dict:
     global _engine, _engine_thread
 
     with _engine_lock:
+        # Build the replacement first: if Spotify or the database cannot be
+        # reached, the session that is running keeps running.
+        try:
+            db = DatabaseClient(config=DatabaseConfig())
+            spotify = SpotifyClient.create()
+            broadcast = BroadcastClient()
+            udp = UDPListener()
+        except Exception as e:
+            logger.exception("Could not start a new session")
+            return {"error": f"Could not start a session: {e}"}
+
         if _engine is not None:
             _engine.request_stop()
-
-        db = DatabaseClient(config=DatabaseConfig())
-        spotify = SpotifyClient.create()
-        broadcast = BroadcastClient()
-        udp = UDPListener()
+            if _engine_thread is not None:
+                _engine_thread.join(timeout=15)
 
         _engine = Engine(
             db=db,
@@ -973,11 +981,10 @@ def auto_start() -> None:
             projector=_load_projector(),
             norm_target=_get_norm_target(),
         )
-        pb = spotify.poll_playback()
-        seed = pb.current_track_id if pb.is_playing else None
-
+        # The server coming up is not a request for music: continue from
+        # what is playing, but never start a track by itself.
         _engine_thread = threading.Thread(
-            target=_run_engine, args=(_engine, seed), daemon=True,
+            target=_run_engine, args=(_engine, None, False), daemon=True,
         )
         _engine_thread.start()
         logger.info("Auto-started DJ session")

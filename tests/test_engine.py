@@ -297,3 +297,73 @@ class TestReviewFindings:
         assert len(plays) >= 10
         assert all(p in mood for p in plays[1:]), plays
         assert no_immediate_repeats(plays)
+
+
+def fresh_engine(monkeypatch, tmp_path):
+    clock = FakeClock()
+    monkeypatch.setattr(engine_module, "time", SimpleNamespace(monotonic=clock.monotonic))
+    monkeypatch.setattr(engine_module, "OVERRIDE_PATH", tmp_path / "dj_override.txt")
+    playback = FakePlayback(clock)
+    engine = Engine(FakeDB(), playback, FakeBroadcast(), FakeUDP())
+    return SimpleNamespace(engine=engine, playback=playback, clock=clock)
+
+
+class TestSeeding:
+    def _seed(self, rig, *args, **kwargs):
+        rig.engine._publish(rig.engine._seed(rig.engine.get_snapshot(), *args, **kwargs))
+        return rig.engine.get_snapshot()
+
+    def test_explicit_seed_is_played(self, monkeypatch, tmp_path):
+        rig = fresh_engine(monkeypatch, tmp_path)
+        rig.playback.play_track("t3")
+        rig.playback.plays.clear()
+        state = self._seed(rig, "t12")
+        assert rig.playback.plays == ["t12"]
+        assert state.history == ("t12",)
+
+    def test_seed_already_playing_is_not_restarted(self, monkeypatch, tmp_path):
+        rig = fresh_engine(monkeypatch, tmp_path)
+        rig.playback.play_track("t12")
+        rig.playback.plays.clear()
+        state = self._seed(rig, "t12")
+        assert rig.playback.plays == [] and state.history == ("t12",)
+
+    def test_seed_that_cannot_start_falls_back_to_what_is_playing(self, monkeypatch, tmp_path):
+        rig = fresh_engine(monkeypatch, tmp_path)
+        rig.playback.play_track("t3")
+        rig.playback.play_ok = False
+        state = self._seed(rig, "t12")
+        assert state.history == ("t3",)
+
+    def test_server_start_with_spotify_paused_starts_nothing(self, monkeypatch, tmp_path):
+        rig = fresh_engine(monkeypatch, tmp_path)
+        rig.playback.play_track("t3")
+        rig.clock.advance(30)
+        rig.playback.pause()
+        rig.playback.plays.clear()
+        state = self._seed(rig, None, autoplay=False)
+        assert rig.playback.plays == []
+        assert state.history == ("t3",) and not state.dj_active
+        run(rig, 60)
+        assert rig.playback.plays == []
+        # Resume carries on from there and the DJ keeps going afterwards.
+        rig.playback.resume()
+        rig.engine.activate(resumed=True)
+        run(rig, 400)
+        assert len(rig.playback.plays) >= 1
+
+    def test_server_start_with_nothing_playing_waits(self, monkeypatch, tmp_path):
+        rig = fresh_engine(monkeypatch, tmp_path)
+        state = self._seed(rig, None, autoplay=False)
+        assert rig.playback.plays == [] and state.history == ()
+        run(rig, 30)
+        rig.playback.play_track("t5")          # the user starts something
+        rig.playback.plays.clear()
+        run(rig, 400)
+        assert rig.engine.get_snapshot().history[0] == "t5"
+        assert len(rig.playback.plays) >= 1
+
+    def test_pressing_start_with_nothing_playing_starts_music(self, monkeypatch, tmp_path):
+        rig = fresh_engine(monkeypatch, tmp_path)
+        state = self._seed(rig, None)
+        assert len(rig.playback.plays) == 1 and len(state.history) == 1
