@@ -4,43 +4,79 @@
 
 ALBart started as an ambient audio visualization system — listening to the room and displaying matching album art on a 32x32 LED matrix. It has evolved into a full AI DJ that navigates through high-dimensional audio embedding space, with orbit navigation, mood filtering, and a web control center.
 
-It runs in several modes:
+The DJ is used unattended at parties and for all-day listening. **The quality bar is that music never stops on its own.** A wrong track is a minor fault; silence is a major one.
 
-- **DJ mode** (`python3 -m albart.dj`): automated music navigation through Spotify, controlled via web UI
-- **Listener mode** (`python3 -m albart.listener`): ambient audio recognition driving an LED display
+Programs:
+
+- **Control Center** (`./start`, or `python3 -m albart.dj_server`): web API + React UI for the DJ. This is the normal way to run the DJ.
+- **DJ CLI** (`python3 -m albart.dj`): the same engine without the web UI
+- **Listener** (`python3 -m albart.listener`): ambient audio recognition driving an LED display
 - **MapView** (`python3 -m albart.mapview`): real-time visualization of position in embedding space
-- **Control Center** (`python3 -m albart.dj_server`): web API + React UI for DJ control
 - **Offline pipeline** (`python3 -m albart.pipeline.run_pipeline`): builds the track database from Spotify
 
-Full spec: `albart_spec.md`
+Other docs: `README.md` (user-facing usage), `albart_spec.md` (original listener spec — historical, predates the DJ), `MUSIC_MAP.md`, `PORTING.md`. Where they disagree with this file about the DJ, this file wins.
 
 ---
 
 ## Design Principles
 
+These are the rules new code must follow. Existing code falls short in places; see **Known Deviations** — those are debts, not precedents.
+
 ### Functional Architecture (core → effects → engine)
 
-The DJ system follows a functional architecture inspired by the MAExpert project:
+- **Pure logic** (`albart/core/`): All decision-making is in pure functions. They take immutable state + parameters and return `LogicResult(new_state, commands)`. No I/O, no side effects, no clock reads (time is a `now` parameter), no global randomness (an `rng` is a parameter). Imports are limited to the standard library, `numpy`, `pydantic`, and other `albart.core` modules. Fully unit-testable with zero infrastructure.
 
-- **Pure logic** (`albart/core/`): All decision-making is in pure functions. They take immutable state + parameters and return `LogicResult(new_state, commands)`. No I/O, no side effects, no `time.monotonic()` calls — time is a parameter. This layer is fully unit-testable with zero infrastructure.
+- **Effects** (`albart/effects/`): All side effects (Spotify API, database queries, UDP broadcast, CLAP inference, Claude API) are isolated here. Effects never modify DJ state — they execute commands and return results. An effect that fails returns a failure value (`False`, `None`, empty list) and logs; it does not raise into the poll loop.
 
-- **Effects** (`albart/effects/`): All side effects (Spotify API, database queries, UDP broadcast, CLAP inference) are isolated in this layer. Effects never modify DJ state — they execute commands and return results.
+- **Engine** (`albart/engine.py`): The state owner. Runs the poll loop: gather inputs → call pure logic → execute commands → publish new state. Contains wiring only — if a branch in the engine is deciding *what the DJ should do*, it belongs in `core/`.
 
-- **Engine** (`albart/engine.py`): The single-threaded state owner. Runs the poll loop: gather inputs → call pure logic → execute commands → publish new state. The ONLY writer of `DJState`.
+- **Server** (`albart/server/`): Thin FastAPI adapter. Reads engine state via immutable snapshots (`engine.get_snapshot()`). Requests changes through the engine's public methods. Never reaches into engine privates (`_engine._x`) and holds no DJ decisions of its own.
 
-- **Server** (`albart/server/`): Thin FastAPI adapter. Reads engine state via immutable snapshots (`engine.get_snapshot()`). Mutations go through `engine.update_param()`, `engine.enqueue_action()`, or direct engine methods like `engine.skip()`.
+### Immutable State, One Writer
 
-### Immutable State
+`DJState` is a frozen Pydantic model. Logic functions return new copies via `model_copy(update={...})`.
 
-`DJState` is a frozen Pydantic model. Logic functions return new copies via `model_copy(update={...})`. This eliminates race conditions by design — the server thread reads snapshots that can never be mutated out from under it.
+Two threads exist: the engine's poll loop and the FastAPI request threads. The poll loop is the only place that runs logic and publishes a new `DJState`. Request threads hand work to it:
+
+- a single-field setting → `engine.update_param(name, value)`
+- anything that reads state and then writes it (skip, new set, apply orbit, set mood) → `engine.enqueue_action(...)`, applied by the poll loop at the top of its next tick
+
+A request thread must never do read-state → compute → write-state itself, even under the lock: the poll loop may publish in between and one of the two updates is silently lost.
 
 ### Commands as Data
 
-Pure logic never executes side effects. Instead it returns command objects (`PlayTrackCommand`, `FindNeighborsCommand`, `ComputeMoodMaskCommand`, etc.) that the engine dispatches to the effects layer. This makes the logic testable and the control flow auditable.
+Pure logic never executes side effects. It returns command objects (`PlayTrackCommand`, `FindNeighborsCommand`, `ComputeMoodMaskCommand`, etc.) that the engine dispatches to the effects layer. Results come back into logic through an `on_*` function (`on_neighbors_found`, `on_track_played`, ...).
 
 ### One Implementation Per Concept
 
-Before the refactor, neighbor-finding was duplicated in 4 methods with inconsistent artist penalties. Now there is one `select_from_candidates()` function parameterized by penalty strength. Apply this principle to new features: parameterize, don't duplicate.
+Before the refactor, neighbor-finding was duplicated in 4 methods with inconsistent artist penalties. Now there is one `select_from_candidates()` function parameterized by penalty strength. Parameterize, don't duplicate. This applies equally to "pick the next track and play it": the poll loop, skip and new-set should share one path.
+
+### Liveness: Every State Has a Way Forward
+
+Every stall so far has been the same shape: an unusual sequence of events leaves the DJ in a state from which nothing ever triggers the next track. For any change to navigation, playback or the engine, ask of each reachable state: *what will cause the next track to start, and what if that event never comes?*
+
+Rules that follow:
+
+- While `dj_active` is true and the DJ has history, some branch of `on_poll_tick` must eventually emit a pick or a play. Waiting is always bounded by a timeout that leads to recovery.
+- A failed command (play, neighbor search, ingest) must leave the state retryable — never consume the pick or mark progress before the effect has succeeded.
+- `dj_active=False` ("Spotify Control") is the one deliberate idle state. Any explicit request for a track (skip, new set, play, map click) must leave the DJ either active or visibly idle in the UI — never silently idle.
+- Recovery never fights the user: a pause the user asked for is not a stall.
+
+Test these as **scenario tests** — a sequence of `on_poll_tick` / `on_*` calls with advancing `now` (pause → new set → track ends; device drops → skip; play fails twice → succeeds).
+
+---
+
+## Spotify Realities
+
+Behaviours learned the hard way. Code touching playback must hold up under all of them.
+
+- **Relinking**: asking Spotify to play track ID X often results in it reporting a different ID Y for the same recording, with no `linked_from`. `SpotifyClient._canonical_id` maps Y back to X (ISRC, else title + artist + duration). Never compare a raw Spotify ID against a library ID without it.
+- **Vanishing session**: when a track ends or a device sleeps, `current_playback()` returns nothing at all — different from a user pause, which still reports the track with `is_playing=False`.
+- **No active device**: play/resume calls fail with `NO_ACTIVE_DEVICE` after idle periods. The client retries on the last device it saw; a freshly started client has seen none, so the first play after a restart needs an active device.
+- **Track end**: Spotify stops at `progress_ms=0, is_playing=False` on the finished track; it does not advance by itself. The DJ must start the next track before the current one ends.
+- **Network**: polls fail intermittently (connection resets, timeouts). A failed poll is "no information", not "playback stopped".
+- **Auth**: refresh tokens expire. `python3 tools/spotify_login.py` re-authorizes. The redirect URI must use `127.0.0.1`, not `localhost`.
+- **Polling is 5 s**: anything that must happen "at the end of the track" is decided from an extrapolated progress estimate.
 
 ---
 
@@ -48,38 +84,45 @@ Before the refactor, neighbor-finding was duplicated in 4 methods with inconsist
 
 ### Database: PostgreSQL + pgvector
 
-All track metadata, 512D CLAP embeddings, and UMAP projections are stored in PostgreSQL with pgvector HNSW indexes. This replaced the previous SQLite + .npy + FAISS setup.
+All track metadata, 512D CLAP embeddings, and UMAP projections are stored in PostgreSQL with pgvector HNSW indexes.
 
-- `DatabaseClient` (`effects/database.py`) owns all database access
-- Connection pooling via `ThreadedConnectionPool`
+- `DatabaseClient` (`effects/database.py`) owns all database access, for the DJ, the pipeline, and the listener/mapview runtime
+- Connection pooling via `ThreadedConnectionPool`; it is used from both the engine thread and request threads
 - Vector search via `<->` operator (L2 distance) with HNSW indexes
-- Docker Compose available (`docker-compose.yml`) or use local PostgreSQL
+- Normally a local PostgreSQL (db, user and password all `albart`, port 5432); `docker-compose.yml` is the alternative
 
-The SQLite database (`data/db.sqlite`) still exists for backward compatibility with tools and the listener/mapview runtime, but the DJ system uses PostgreSQL exclusively.
+SQLite, `.npy` and FAISS are gone from the running system. They survive only as the source for `effects/migrate.py`; do not add new readers.
 
 ### Embedding Space Usage
 
-Three embedding representations exist, with two actively used for navigation:
-- **512D CLAP**: captures audio texture (timbre, energy, production). Used for normal DJ hops.
-- **25D UMAP**: parametric projection of 512D CLAP. Primary navigation space for both orbit dwell and transit. Trained via `tools/build_umap_25d_parametric.py`; new tracks are projected on ingest.
-- **5D UMAP** (legacy): kept in the database for map display compatibility, but no longer used for navigation.
+- **512D CLAP**: captures audio texture (timbre, energy, production). Used for mood masks and text queries.
+- **25D UMAP**: parametric projection of 512D CLAP. The navigation space: normal hops, long hops, orbit dwell and transit. Trained via `tools/build_umap_25d_parametric.py`; new tracks are projected on ingest (`effects/umap_projector.py`).
+- **5D UMAP** (legacy): kept in the database for map display compatibility, not used for navigation.
 
 ### Orbit Navigation
 
 The orbit is a two-phase state machine cycling through anchor tracks:
-- **Dwell phase**: play music near the current anchor using 25D neighbor hops.
+- **Dwell phase** (15 minutes): play music near the current anchor using 25D neighbor hops.
 - **Transit phase**: step through 25D space toward the next anchor.
 
-Anchor tracks are chosen by Claude from the full library. The orbit state machine is pure (`core/orbit_logic.py`) — all time-dependent decisions take `current_time` as a parameter.
+Anchors are proposed by Claude as "Artist — Title" descriptions and resolved to library tracks by `find_track` (substring scoring — it can mis-resolve short titles and remixes, and silently picks something else when the track is not in the library). The state machine is pure (`core/orbit_logic.py`).
+
+### On-the-fly Ingestion
+
+When Spotify plays a track that is not in the library, `effects/ingest.py` downloads a preview, embeds it with CLAP, projects to 25D and inserts it. It runs CLAP on the engine's time, so it must never block the poll loop long enough to miss a track ending, and it must go through `_canonical_id` first or relinked tracks become duplicates.
+
+### Claude API
+
+Used for mood interpretation, orbit anchor selection and map labels. The model ID is defined once and referenced everywhere. Claude calls are slow and can fail: they run on request threads, never in the poll loop, and every caller handles failure with a usable fallback.
 
 ### Credentials
 
-Spotify credentials come from environment variables only — never from config files.
-- `SPOTIPY_CLIENT_ID`, `SPOTIPY_CLIENT_SECRET`, `SPOTIPY_REDIRECT_URI`
+Secrets come from environment variables only — never from config files, never logged, never committed. `./start` loads them from the untracked `.env`.
+- `SPOTIPY_CLIENT_ID`, `SPOTIPY_CLIENT_SECRET`, `SPOTIPY_REDIRECT_URI`, `ANTHROPIC_API_KEY`
 
 ### Display Backend (Listener/MapView)
 
-`DisplayBackend.show_frame(rgb_array)` is the only way to update the display. Backend selected at startup from config. This applies to the listener and mapview — the DJ system uses Spotify for playback, not the display.
+`DisplayBackend.show_frame(rgb_array)` is the only way to update the display. Backend selected at startup from config. The DJ does not use it.
 
 ### Pipeline Idempotency
 
@@ -89,7 +132,19 @@ Spotify credentials come from environment variables only — never from config f
 
 ### Logging
 
-Use the `logging` module throughout. No bare `print` except in CLI entry points (where `tqdm` is preferred).
+Use the `logging` module throughout. No bare `print` except in CLI entry points (where `tqdm` is preferred). Every automatic recovery, fallback or swallowed error logs one line saying what happened — the log is how stalls get diagnosed afterwards.
+
+---
+
+## Known Deviations
+
+Places where the code does not yet meet the principles above. Fix them when working nearby; do not copy them.
+
+- `engine.skip()` and `engine.new_set()` run on request threads, do read → compute → write on `DJState`, and each carries its own copy of the pick-and-play sequence.
+- `engine.py` (~1000 lines) contains decision logic that belongs in `core/`.
+- `server/app.py` (~900 lines) is not thin: it makes Claude API calls inline, hard-codes the model ID in four places, and reaches into engine internals (`_engine.playback`, `_engine.db`, `_engine._execute_mood_mask`, `_engine._udp`).
+- Engine paths (skip, new set, command dispatch, ingestion) have no tests; only `core/` is covered.
+- `tools/test_transit.py` imports the deleted `albart/orbit.py`.
 
 ---
 
@@ -97,6 +152,7 @@ Use the `logging` module throughout. No bare `print` except in CLI entry points 
 
 ```
 ALBart/
+  start                       # Launch backend + UI (loads .env, checks PostgreSQL)
   albart/
     core/                     # Pure logic — NO I/O imports allowed
       state.py                # Frozen Pydantic: DJState, OrbitState, MoodState, etc.
@@ -109,13 +165,16 @@ ALBart/
 
     effects/                  # Side effects — all I/O lives here
       database.py             # PostgreSQL + pgvector client
-      spotify.py              # Spotify playback control
+      playback.py             # Playback interface the engine depends on
+      spotify.py              # Spotify playback control (relinking, device fallback)
+      ingest.py               # On-the-fly ingestion of unknown tracks
+      umap_projector.py       # Parametric 512D → 25D projection
       broadcast.py            # UDP broadcast to map display
       udp_listener.py         # Live audio embedding receiver
-      migrate.py              # SQLite → PostgreSQL migration
+      migrate.py              # One-off SQLite → PostgreSQL migration
 
-    server/                   # FastAPI thin adapter
-      app.py                  # API endpoints (reads snapshots, dispatches commands)
+    server/                   # FastAPI adapter
+      app.py                  # API endpoints
       models.py               # Request/response Pydantic models
 
     engine.py                 # DJ engine: poll loop, command dispatch, state owner
@@ -124,31 +183,28 @@ ALBart/
     dj_server.py              # CLI entry: python3 -m albart.dj_server
     listener.py               # CLI entry: python3 -m albart.listener
     mapview.py                # CLI entry: python3 -m albart.mapview
-    orbit.py                  # Legacy orbit (kept for tools compatibility)
+    artdisplay.py             # Alias for the listener entry point
     text_embedder.py          # Lazy-loading CLAP text embedding
     utils.py                  # Shared helpers: get_device(), load_config()
 
     pipeline/                 # Offline data pipeline
-      spotify.py              # Spotify API client
-      downloader.py           # Preview + art download
-      embedder.py             # CLAP inference + PostgreSQL storage
-      database.py             # Pipeline database access (delegates to effects/)
-      preprocess.py           # Image downsampling
-      deezer.py               # Deezer preview fallback
-      itunes.py               # iTunes preview fallback
       run_pipeline.py         # CLI: python3 -m albart.pipeline.run_pipeline
+      ingest_playlist.py      # CLI: add a playlist to the library
+      spotify.py, downloader.py, embedder.py, database.py, preprocess.py
+      deezer.py, itunes.py    # Preview fallbacks
 
-    runtime/                  # Listener/MapView runtime (uses legacy paths)
-      audio.py, embedder.py, lookup.py, loop.py, display.py, ...
+    runtime/                  # Listener/MapView runtime (audio, lookup, displays)
+    roomear/                  # Room-audio embedding service
 
   ui/                         # React frontend (Vite + TypeScript)
-    src/App.tsx               # DJ web UI (API at http://127.0.0.1:8765)
+    src/App.tsx               # The whole DJ web UI (API at http://127.0.0.1:8765)
 
   tests/                      # Unit tests (pure logic, zero infrastructure)
   tools/                      # Offline analysis and diagnostic scripts
-  docker-compose.yml          # PostgreSQL + pgvector
+    spotify_login.py          # Re-authorize Spotify
+  docker-compose.yml          # PostgreSQL + pgvector (alternative to local install)
   setup_database.py           # One-command database build
-  config.yaml
+  config.yaml                 # Listener/MapView/pipeline settings (no secrets)
   requirements.txt
   data/                       # gitignored — generated data + art files
 ```
@@ -179,22 +235,33 @@ CLAP model: `laion/clap-htsat-unfused`, embedding dim 512, input 48kHz mono.
 ### Running
 
 ```bash
-# Start PostgreSQL (if using Docker)
-docker compose up -d
+# Everything (backend on :8765, UI on :5173). Needs PostgreSQL running and .env present.
+./start
 
-# Start the DJ server with hot-reload
-python3 -m albart.dj_server --reload
-
-# Start the React UI (separate terminal)
+# Or separately
+python3 -m albart.dj_server            # add --reload only when nobody is listening
 cd ui && npm run dev
 
-# Run tests
+# Tests
 python3 -m pytest tests/ -v
 ```
 
+### Working While the DJ Is Live
+
+The DJ is often playing while code is being changed.
+
+- Python edits do not affect the running server (`./start` runs without `--reload`); they load on the next restart. The Vite dev server **does** hot-reload `ui/` edits into the live UI.
+- Restarting the server loses the orbit position, played history and the remembered Spotify device. Do not restart during a session without asking.
+- Verify against the live system through read-only endpoints (`/api/status`). Anything that changes what is playing (skip, play, mood, orbit) needs the user's go-ahead.
+- Spotify-side behaviour cannot be unit-tested. Say so explicitly when a fix has only been tested with fakes.
+
 ### Testing
 
-The pure core has 78 unit tests that run in <200ms with zero infrastructure — no database, no Spotify, no network. When adding navigation logic, write tests against the core functions first.
+The pure core is covered by unit tests that run in well under a second with zero infrastructure — no database, no Spotify, no network. `python3 -m pytest tests/` must pass before any commit.
+
+- A bug fix comes with a test that fails without it.
+- Navigation and playback changes come with scenario tests (see **Liveness**).
+- If logic is hard to test because it lives in the engine or server, that is the signal to move it into `core/`.
 
 ### Adding Features
 
@@ -202,3 +269,4 @@ The pure core has 78 unit tests that run in <200ms with zero infrastructure — 
 2. If it needs I/O (API call, database query, file read): add it to `effects/`.
 3. Wire them together in `engine.py` via the command pattern.
 4. Expose to the UI via `server/app.py` endpoints.
+5. Walk the liveness questions for every new state or waiting condition.
