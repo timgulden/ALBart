@@ -1,13 +1,13 @@
 services:
   db:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.1-pg16   # >= 0.8 needed for iterative HNSW scans
     container_name: albart-db
     environment:
       POSTGRES_DB: albart
       POSTGRES_USER: albart
       POSTGRES_PASSWORD: albart
     ports:
-      - "5433:5432"  # 5433 to avoid conflicting with local PostgreSQL
+      - "5433:5432"  # 5433 to avoid a local PostgreSQL; run ALBart with ALBART_DB_PORT=5433
     volumes:
       - albart-pgdata:/var/lib/postgresql/data
     healthcheck:

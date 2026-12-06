@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
 """ALBart Database Setup — builds everything from scratch.
 
-Runs the full pipeline to create a new ALBart database from your Spotify
-top tracks.  Steps:
+Builds a new ALBart library in PostgreSQL from your Spotify top tracks:
 
+  0. Create the schema (PostgreSQL + pgvector must be running).
   1. Pull top tracks from Spotify, download previews + art, compute CLAP
-     embeddings, build FAISS indices.
-  2. Build 2D UMAP projection (for the UMAP map view).
-  3. Build 5D UMAP projection (for the neighborhood 3D view).
-  4. Build Voronoi cluster labels (optional, requires ANTHROPIC_API_KEY).
-  5. Build CLAP text label embeddings (optional, for future use).
+     embeddings and store them.
+  2. Fit the 25D UMAP map the DJ navigates and train the projection model
+     used for tracks added later.
+  3. Build genre clusters for the mood filter (labelled by Claude when
+     ANTHROPIC_API_KEY is set).
 
 Prerequisites:
-  - Set SPOTIPY_CLIENT_ID and SPOTIPY_CLIENT_SECRET environment variables
-    (from https://developer.spotify.com/dashboard)
-  - Optionally set ANTHROPIC_API_KEY for Voronoi cluster labeling
-  - Install dependencies: pip install -r requirements.txt
+  - PostgreSQL with pgvector >= 0.8 (local on 5432, or docker-compose with
+    ALBART_DB_PORT=5433)
+  - SPOTIPY_CLIENT_ID and SPOTIPY_CLIENT_SECRET in the environment
+  - pip install -r requirements.txt
 
 Usage:
-    python setup_database.py              # full setup
-    python setup_database.py --skip-voronoi --skip-text-labels
-    python setup_database.py --force      # rebuild everything from scratch
+    python setup_database.py
+    python setup_database.py --skip-clusters
+    python setup_database.py --force      # re-embed and REFIT the map: every
+                                          # track gets a new 25D position
 """
 
 import argparse
@@ -61,13 +62,12 @@ def main():
         help="Rebuild everything even if outputs exist",
     )
     parser.add_argument(
-        "--skip-voronoi", action="store_true",
-        help="Skip Voronoi cluster labeling (requires ANTHROPIC_API_KEY)",
+        "--skip-clusters", action="store_true",
+        help="Skip genre clusters (used by the mood filter)",
     )
-    parser.add_argument(
-        "--skip-text-labels", action="store_true",
-        help="Skip CLAP text label embeddings",
-    )
+    # Accepted for compatibility; those steps no longer exist.
+    parser.add_argument("--skip-voronoi", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--skip-text-labels", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     force = ["--force"] if args.force else []
@@ -96,49 +96,43 @@ def main():
         [sys.executable, "-m", "albart.pipeline.run_pipeline"] + force,
     )
 
-    # Step 2: 2D UMAP (required for map view)
+    # Step 2: 25D UMAP + projection model (required: the DJ navigates in 25D)
     run_step(
-        "2D UMAP projection (map view)",
-        [sys.executable, "tools/build_umap.py"] + force,
+        "25D UMAP map + projection model (DJ navigation)",
+        [sys.executable, "tools/build_umap_25d_parametric.py"] + force,
+    )
+    # Tracks embedded after the model was trained (a re-run on an existing
+    # library) get their 25D position from the model.
+    run_step(
+        "Place remaining tracks on the 25D map",
+        [sys.executable, "tools/backfill_umap_25d.py", "--apply"],
     )
 
-    # Step 3: 5D UMAP (required for neighborhood view)
-    run_step(
-        "5D UMAP projection (neighborhood view)",
-        [sys.executable, "tools/build_umap_5d.py"] + force,
-    )
-
-    # Step 4: Voronoi labels (optional)
-    if not args.skip_voronoi:
-        if os.environ.get("ANTHROPIC_API_KEY"):
-            run_step(
-                "Voronoi cluster labels (Claude API)",
-                [sys.executable, "tools/build_voronoi.py"] + force,
-                required=False,
-            )
-        else:
-            print("\n  Skipping Voronoi labels (ANTHROPIC_API_KEY not set)")
-    else:
-        print("\n  Skipping Voronoi labels (--skip-voronoi)")
-
-    # Step 5: Text labels (optional)
-    if not args.skip_text_labels:
+    # Step 3: Genre clusters for the mood filter (labels need ANTHROPIC_API_KEY)
+    if not args.skip_clusters:
+        label = [] if os.environ.get("ANTHROPIC_API_KEY") else ["--no-label"]
+        if label:
+            print("\n  ANTHROPIC_API_KEY not set: clusters will be built without labels")
         run_step(
-            "CLAP text label embeddings",
-            [sys.executable, "tools/build_text_labels.py"] + force,
+            "Genre clusters (mood filter)",
+            [sys.executable, "tools/build_clusters.py"] + force + label,
             required=False,
         )
     else:
-        print("\n  Skipping text labels (--skip-text-labels)")
+        print("\n  Skipping genre clusters (--skip-clusters)")
+
+    # The 2D/5D UMAP, Voronoi and text-label builders (tools/build_umap.py,
+    # build_umap_5d.py, build_voronoi.py, build_text_labels.py) still read
+    # the FAISS/.npy files of the pre-PostgreSQL pipeline and cannot run on
+    # a fresh install.  They only feed the legacy `--view umap` map display.
 
     print(f"\n{'='*60}")
     print("  Setup complete!")
     print(f"{'='*60}")
     print("\nTo run ALBart:")
-    print("  python -m albart.listener                    # audio recognition + LED")
-    print("  python -m albart.mapview --mode half --view neighborhood  # 3D visualization")
-    print("  python -m albart.dj --mode exact             # automated DJ")
-
+    print("  ./start                         # DJ control center (backend + web UI)")
+    print("  python3 -m albart.dj            # DJ without the web UI")
+    print("  python3 -m albart.listener      # audio recognition + LED display")
 
 if __name__ == "__main__":
     main()

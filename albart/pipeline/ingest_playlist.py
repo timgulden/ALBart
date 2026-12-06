@@ -435,6 +435,12 @@ def main() -> None:
         from albart.effects.umap_projector import UmapProjector
         projector = UmapProjector.load(full_path)
 
+    if projector is None:
+        logger.warning(
+            "No 25D UMAP model at %s: tracks will be stored but the DJ cannot "
+            "navigate to them. Train it with tools/build_umap_25d_parametric.py, "
+            "then run tools/backfill_umap_25d.py --apply.", full_path)
+
     stored = 0
     for tid, emb in tqdm(embeddings.items(), desc="Storing"):
         try:

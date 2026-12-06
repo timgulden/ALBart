@@ -140,16 +140,19 @@ def run(force: bool = False, skip_spotify: bool = False) -> None:
                 database.update_embedding_status(track_id, "error")
                 continue
 
+            # Store first, then mark ok: a crash in between must leave the
+            # track 'pending' (retried next run), never ok-without-embedding.
+            embedder.save_embeddings_to_db([track_id], emb[np.newaxis, :])
+            database.update_embedding_status(track_id, "ok")
             new_ids.append(track_id)
             new_embeddings.append(emb)
-            database.update_embedding_status(track_id, "ok")
         except Exception as e:
             logger.error("Embedding failed for %s: %s", track_id, e)
             database.update_embedding_status(track_id, "error")
 
-    # --- Store embeddings in PostgreSQL (replaces FAISS index build) ---
+    # --- Place the new tracks on the 25D map the DJ navigates ---
     if new_ids:
-        embedder.save_embeddings_to_db(new_ids, np.stack(new_embeddings))
+        _project_new_tracks(new_ids, np.stack(new_embeddings), config)
         print(f"Stored {len(new_ids)} embeddings in PostgreSQL.")
 
     # --- Summary ---
@@ -163,6 +166,23 @@ def run(force: bool = False, skip_spotify: bool = False) -> None:
     print(f"  no_preview: {status_counts.get('no_preview', 0)}")
     print(f"  error:      {status_counts.get('error', 0)}")
     print(f"  pending:    {status_counts.get('pending', 0)}")
+
+
+def _project_new_tracks(track_ids: list, embeddings: np.ndarray, config: dict) -> None:
+    """Project newly embedded tracks to 25D with the trained UMAP model."""
+    model_path = DATA_DIR.parent / config.get("umap_25d", {}).get(
+        "model_path", "data/umap_25d_model/model.pt")
+    if not model_path.exists():
+        print("No 25D UMAP model yet — run: python3 tools/build_umap_25d_parametric.py\n"
+              "(it places every embedded track on the map the DJ navigates)")
+        return
+    from albart.effects.umap_projector import UmapProjector
+    projector = UmapProjector.load(model_path)
+    db = database.get_db()
+    coords = projector.project_batch(embeddings.astype(np.float32))
+    for track_id, vec in zip(track_ids, coords):
+        db.upsert_umap_25d(track_id, vec)
+    print(f"Placed {len(track_ids)} new tracks on the 25D map.")
 
 
 def main() -> None:

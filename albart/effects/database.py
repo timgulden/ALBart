@@ -11,6 +11,7 @@ construction time, connection pooling is managed internally.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -33,8 +34,10 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class DatabaseConfig:
-    host: str = "localhost"
-    port: int = 5432
+    """Where the database is.  ``ALBART_DB_HOST`` / ``ALBART_DB_PORT``
+    override the defaults (docker-compose publishes the database on 5433)."""
+    host: str = field(default_factory=lambda: os.environ.get("ALBART_DB_HOST", "localhost"))
+    port: int = field(default_factory=lambda: int(os.environ.get("ALBART_DB_PORT", "5432")))
     database: str = "albart"
     user: str = "albart"
     password: str = "albart"
