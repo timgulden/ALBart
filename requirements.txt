@@ -4,7 +4,7 @@ Pillow
 torch
 transformers
 psycopg2-binary
-pgvector
+pgvector>=0.4,<0.5    # 0.5 returns Vector objects instead of NumPy arrays and needs Python 3.10+
 sounddevice
 numpy
 pygame
