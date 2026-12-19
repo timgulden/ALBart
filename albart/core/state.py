@@ -135,6 +135,10 @@ class DJState(BaseModel, frozen=True):
     # sits stopped at the start of a finished track.  (A user pause
     # mid-track is not a stall.)
     idle_since: float | None = None        # when the stall was seen / last retry
+    # The track the DJ started that has not yet been seen to keep playing,
+    # and how many times it has been sent (see navigation.CONFIRM_SECONDS).
+    unconfirmed_play: str | None = None
+    start_attempts: int = 0
     idle_was_playing: bool = False         # it stopped on its own → recover
 
     # ── Pending-pick state machine ───────────────────────────────────

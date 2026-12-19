@@ -237,7 +237,11 @@ class TestTrackEnd:
         assert plays(result) == []
         later = 1005.0 + ENDED_RECOVERY_SECONDS
         result = on_poll_tick(result.state, ended(later, "t2"), now=later)
-        assert plays(result) == ["t3"]
+        # It never got going, so nobody has heard it: it is sent again, and
+        # the pick made for after it is kept.
+        assert plays(result) == ["t2"]
+        state = on_track_played(result.state, "t2", later).state
+        assert state.history[-1] == "t2" and state.next_pick == "t3"
 
     def test_vanished_with_nothing_picked_plays_within_one_recovery(self, base, rng):
         state = on_poll_tick(base, vanished(1000.0), now=1000.0).state
@@ -515,3 +519,77 @@ class TestUserTakesOver:
             state = result.state
             played += [c for c in result.commands if isinstance(c, PlayTrackCommand)]
         assert [c.track_id for c in played] == ["t2"]
+
+
+class TestTrackThatNeverCameUp:
+    """Spotify accepts a play, reports the track playing for a few seconds
+    and then has no session at all: the player never loaded it (seen on a
+    very slow network, 2026-12-19).  The DJ sends the same track again; it
+    does not count it as heard and move on through the orbit."""
+
+    def _started(self, base, now=1000.0):
+        orbit = OrbitState(anchors=(
+            OrbitAnchorState(description="A", track_id="a"),
+            OrbitAnchorState(description="B", track_id="b"),
+        ), dwell_start_mono=now)
+        state = base.model_copy(update={"orbit": orbit})
+        return on_track_played(state, "t2", now).state
+
+    def _recover(self, state, now):
+        """The session vanishes and stays gone until recovery acts."""
+        state = on_poll_tick(state, vanished(now), now=now).state
+        now += IDLE_RECOVERY_SECONDS + 1
+        return on_poll_tick(state, vanished(now), now=now), now
+
+    def test_same_track_is_sent_again(self, base):
+        state = self._started(base)
+        # Spotify's servers report it playing although the player is silent.
+        state = on_poll_tick(state, pb(5_000, t=1005.0, track="t2"), now=1005.0).state
+        state = on_poll_tick(state, pb(10_000, t=1010.0, track="t2"), now=1010.0).state
+        result, now = self._recover(state, 1015.0)
+        assert plays(result) == ["t2"] and finds(result) == []
+        after = on_track_played(result.state, "t2", now).state
+        assert after.history == ("t0", "t1", "t2")          # one entry, not two
+        assert after.orbit == state.orbit                    # the orbit has not moved
+
+    def test_stopped_at_zero_is_also_sent_again(self, base):
+        state = self._started(base)
+        state = on_poll_tick(state, ended(1005.0, track="t2"), now=1005.0).state
+        now = 1005.0 + ENDED_RECOVERY_SECONDS + 1
+        result = on_poll_tick(state, ended(now, track="t2"), now=now)
+        assert plays(result) == ["t2"] and finds(result) == []
+
+    def test_after_a_few_attempts_it_moves_on(self, base):
+        """A track that cannot be played must not hold the DJ for ever."""
+        state, now, sent = self._started(base), 1005.0, 0
+        for _ in range(10):
+            result, now = self._recover(state, now)
+            if finds(result):
+                break
+            assert plays(result) == ["t2"]
+            sent += 1
+            state = on_track_played(result.state, "t2", now).state
+            now += 5.0
+        else:
+            pytest.fail("never moved on to another track")
+        assert 1 <= sent <= 5
+
+    def test_track_that_really_played_is_not_sent_again(self, base):
+        state = self._started(base)
+        state = on_poll_tick(state, pb(25_000, t=1025.0, track="t2"), now=1025.0).state
+        result, _ = self._recover(state, 1030.0)
+        assert plays(result) == [] and len(finds(result)) == 1
+
+    def test_failed_polls_do_not_count_as_playing(self, base):
+        state = self._started(base)
+        for now in (1005.0, 1010.0, 1015.0, 1020.0, 1025.0, 1030.0):
+            state = on_poll_tick(state, failed(now), now=now).state
+        result, _ = self._recover(state, 1035.0)
+        assert plays(result) == ["t2"]
+
+    def test_users_own_track_is_not_replayed_when_it_ends(self, base):
+        state = self._started(base)
+        state = on_poll_tick(state, pb(3_000, t=1005.0, track="t9"), now=1005.0).state
+        assert state.history[-1] == "t9"
+        result, _ = self._recover(state, 1010.0)
+        assert plays(result) == [] and len(finds(result)) == 1

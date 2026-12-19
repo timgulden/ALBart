@@ -42,6 +42,14 @@ IDLE_RECOVERY_SECONDS = 15.0
 # a play the shape must persist this long before it counts.
 ENDED_RECOVERY_SECONDS = 10.0
 START_SETTLE_SECONDS = 20.0
+# Spotify accepting a play does not mean the player is playing it: on a
+# slow network its servers report the track playing for some seconds and
+# then report no session at all, the player never having loaded it.  A
+# start counts once the track is seen playing this long after it was sent
+# (or this far in); if playback stops before that, the same track is sent
+# again, up to MAX_START_ATTEMPTS times, instead of moving on.
+CONFIRM_SECONDS = 20.0
+MAX_START_ATTEMPTS = 4
 # Start the pending pick when this little of the current track remains.
 PLAY_LEAD_MS = 2000
 # Normal mode picks the next track once this little remains.  Several poll
@@ -125,6 +133,14 @@ def on_poll_tick(
     prev_playback = state.playback
     if playback.ok:
         state = state.model_copy(update={"playback": playback})
+        if (
+            state.unconfirmed_play is not None
+            and playback.is_playing
+            and playback.current_track_id == state.unconfirmed_play
+            and (now - state.last_play_time >= CONFIRM_SECONDS
+                 or playback.progress_ms >= CONFIRM_SECONDS * 1000)
+        ):
+            state = state.model_copy(update={"unconfirmed_play": None, "start_attempts": 0})
     else:
         # The poll failed: no information.  Keep the last real snapshot —
         # its progress is extrapolated from its timestamp, so a pending
@@ -238,6 +254,18 @@ def on_poll_tick(
             state = state.model_copy(update={"queue_ahead": False})
             message = ("Spotify did not move on to the queued track — starting it "
                        "directly; tracks are started directly from now on")
+        if (
+            state.unconfirmed_play == last_tid
+            and state.start_attempts < MAX_START_ATTEMPTS
+        ):
+            # Spotify took the track but the player never got going with
+            # it: nobody has heard it, so it is still the track to play.
+            return LogicResult(
+                state=state,
+                commands=[_play(state, last_tid)],
+                log_message=(f"{last_tid} did not keep playing after it was started — "
+                             f"sending it again (attempt {state.start_attempts + 1})"),
+            )
         if state.next_pick is not None:
             # The pick stays pending until the play succeeds
             # (on_track_played clears it), so a failed play is retried.
@@ -359,7 +387,9 @@ def _on_queued_track_started(
     # still to come, after this track.
     later_pick = state.next_pick if state.next_pick != track_id else None
     result = on_track_played(state, track_id, now)
-    state = result.state.model_copy(update={"playback": playback})
+    # Spotify changed track by itself: the player is running.
+    state = result.state.model_copy(update={
+        "playback": playback, "unconfirmed_play": None, "start_attempts": 0})
     if later_pick is not None:
         state = state.model_copy(update={
             "next_pick": later_pick,
@@ -703,18 +733,27 @@ def on_track_played(
     # server-thread skip/new_set and engine loop)
     if state.history and state.history[-1] == track_id:
         # Still consume the pick, or it would be started again every time
-        # this track nears its end.
-        return LogicResult(state=state.model_copy(update={
+        # this track nears its end.  A pick for the track *after* this one
+        # (this track is being sent a second time) stays pending.
+        pick_is_this_track = state.next_pick in (None, track_id)
+        consumed = {
             "next_pick": None,
             "monitored_track": None,
             "pending_hop_type": None,
             "orbit_picked": False,
+        } if pick_is_this_track else {}
+        return LogicResult(state=state.model_copy(update={
+            **consumed,
             "play_now": False,
             "queued_pick": None,
             "playback": _fresh_playback(state, track_id, now),
             "last_play_time": now,
             "idle_since": None,
             "idle_was_playing": False,
+            # The same track sent again: one more attempt at it.
+            "unconfirmed_play": track_id,
+            "start_attempts": (
+                state.start_attempts + 1 if state.unconfirmed_play == track_id else 1),
         }))
 
     hop_label = state.pending_hop_type  # "NEW SET", "ORBIT DWELL", "ORBIT TRANSIT", or None
@@ -754,6 +793,8 @@ def on_track_played(
         # this track fails to come up, that is a stall, not a user pause.
         "idle_since": None,
         "idle_was_playing": False,
+        "unconfirmed_play": track_id,
+        "start_attempts": 1,
     })
 
     return LogicResult(
