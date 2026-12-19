@@ -161,7 +161,8 @@ Places where the code does not yet meet the principles above. Fix them when work
 
 ```
 ALBart/
-  start                       # Launch backend + UI (loads .env, checks PostgreSQL)
+  start                       # Launch backend + UI (uses .venv if present, loads .env, checks PostgreSQL)
+  launcher/                   # macOS ALBart.app: AppleScript template + install.sh that builds it
   albart/
     core/                     # Pure logic — NO I/O imports allowed
       state.py                # Frozen Pydantic: DJState, OrbitState, MoodState, etc.
@@ -248,6 +249,9 @@ CLAP model: `laion/clap-htsat-unfused`, embedding dim 512, input 48kHz mono.
 ```bash
 # Everything (backend on :8765, UI on :5173). Needs PostgreSQL running and .env present.
 ./start
+
+# macOS: build ALBart.app (runs ./start in Terminal, opens the UI) and add it to the Dock
+launcher/install.sh --dock
 
 # Or separately
 python3 -m albart.dj_server            # add --reload only when nobody is listening
