@@ -14,6 +14,7 @@ from typing import List, Optional
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 
+from albart.core.device import choose_device
 from albart.core.recording import recording_key
 from albart.core.state import PlaybackSnapshot
 
@@ -45,6 +46,28 @@ def _same_recording(a: dict, b: dict) -> bool:
 # After a failed per-track lookup, wait this long before trying again.
 LOOKUP_RETRY_SECONDS = 600
 REMEMBERED_ITEMS = 20
+
+
+_LOCAL_NAME: List[Optional[str]] = []
+
+
+def _local_computer_name() -> Optional[str]:
+    """What the Spotify app on this computer calls itself: the computer's
+    name (on macOS the one in System Settings, not the network hostname)."""
+    if not _LOCAL_NAME:
+        name = None
+        try:
+            import subprocess
+            out = subprocess.run(["scutil", "--get", "ComputerName"],
+                                 capture_output=True, text=True, timeout=2)
+            name = out.stdout.strip() or None
+        except Exception:
+            pass
+        if name is None:
+            import socket
+            name = socket.gethostname().split(".")[0] or None
+        _LOCAL_NAME.append(name)
+    return _LOCAL_NAME[0]
 
 
 @dataclass(frozen=True)
@@ -261,16 +284,34 @@ class SpotifyClient:
             return False
 
     def _with_device_fallback(self, call) -> None:
-        """Run a playback call; on NO_ACTIVE_DEVICE retry on the last device."""
+        """Run a playback call; on NO_ACTIVE_DEVICE retry on a named device
+        (see ``core/device.py`` for which)."""
         try:
             call()
         except spotipy.SpotifyException as e:
-            device_id = self._relink["device_id"]
-            if "NO_ACTIVE_DEVICE" not in str(e) or not device_id:
+            if "NO_ACTIVE_DEVICE" not in str(e):
                 raise
-            logger.info("No active Spotify device — retrying on last device: %s",
-                        self._relink["device_name"] or device_id)
-            call(device_id=device_id)
+            device = self._fallback_device()
+            if device is None:
+                raise
+            logger.info("No active Spotify device — using %s", device.get("name") or device["id"])
+            call(device_id=device["id"])
+
+    def _fallback_device(self) -> Optional[dict]:
+        """The device to play on when none is active, or None."""
+        remembered = self._relink["device_id"]
+        try:
+            devices = (self.sp.devices() or {}).get("devices") or []
+        except Exception as e:
+            logger.warning("Could not list Spotify devices: %s", e)
+            # Still worth trying the one the music was last on.
+            return {"id": remembered, "name": self._relink["device_name"]} if remembered else None
+        device = choose_device(devices, remembered, _local_computer_name())
+        if device is None:
+            names = ", ".join(d.get("name") or "?" for d in devices) or "none — is Spotify open?"
+            logger.warning("No active Spotify device and no clear one to use (available: %s) "
+                           "— start something playing in Spotify once", names)
+        return device
 
     def resume(self) -> bool:
         try:

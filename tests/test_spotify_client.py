@@ -100,6 +100,96 @@ class TestPollPlayback:
         assert client._relink["device_id"] == "dev9"
 
 
+class NoActiveDevice(FakeSp):
+    """Spotify refuses a play that names no device; one that does works."""
+
+    def __init__(self, devices, **kwargs):
+        super().__init__(**kwargs)
+        self._devices = devices
+        self.started_on = []
+
+    def devices(self):
+        if self._devices is None:
+            raise ConnectionError("timeout")
+        return {"devices": self._devices}
+
+    def start_playback(self, **kwargs):
+        if "device_id" not in kwargs:
+            import spotipy
+            raise spotipy.SpotifyException(404, -1, "Player command failed", reason="NO_ACTIVE_DEVICE")
+        self.started_on.append(kwargs["device_id"])
+
+
+def _device(device_id, name, **extra):
+    return {"id": device_id, "name": name, "is_active": False, "is_restricted": False, **extra}
+
+
+class TestNoActiveDevice:
+    """A freshly started DJ has seen no device; Spotify has none active."""
+
+    @staticmethod
+    def _client(monkeypatch, devices, local="Tim’s MacBook Pro (2)"):
+        from albart.effects import spotify
+        monkeypatch.setattr(spotify, "_local_computer_name", lambda: local)
+        sp = NoActiveDevice(devices)
+        return SpotifyClient(sp=sp), sp
+
+    def test_first_play_goes_to_the_spotify_app_on_this_computer(self, monkeypatch):
+        client, sp = self._client(monkeypatch, [
+            _device("avr1", "409536372917183e"), _device("mac", "Tim’s MacBook Pro (2)")])
+        assert client.play_track("X") is True
+        assert sp.started_on == ["mac"]
+
+    def test_the_only_device_is_used(self, monkeypatch):
+        client, sp = self._client(monkeypatch, [_device("phone", "iPhone")])
+        assert client.play_track("X") is True and sp.started_on == ["phone"]
+
+    def test_device_the_music_was_last_on_wins(self, monkeypatch):
+        client, sp = self._client(monkeypatch, [
+            _device("dev1", "Downstairs"), _device("mac", "Tim’s MacBook Pro (2)")])
+        client._relink["device_id"] = "dev1"
+        assert client.resume() is True and sp.started_on == ["dev1"]
+
+    def test_remembered_device_that_is_gone_falls_back_to_this_computer(self, monkeypatch):
+        client, sp = self._client(monkeypatch, [
+            _device("kitchen", "Kitchen"), _device("mac", "Tim’s MacBook Pro (2)")])
+        client._relink["device_id"] = "dev1"
+        assert client.play_track("X") is True and sp.started_on == ["mac"]
+
+    def test_several_devices_elsewhere_is_not_guessed(self, monkeypatch, caplog):
+        client, sp = self._client(monkeypatch, [
+            _device("a", "Kitchen"), _device("b", "Downstairs")])
+        assert client.play_track("X") is False and sp.started_on == []
+        assert "Kitchen, Downstairs" in caplog.text
+
+    def test_no_devices_at_all_fails_and_says_so(self, monkeypatch, caplog):
+        client, sp = self._client(monkeypatch, [])
+        assert client.play_track("X") is False
+        assert "is Spotify open?" in caplog.text
+
+    def test_restricted_device_is_not_used(self, monkeypatch):
+        client, sp = self._client(monkeypatch, [_device("tv", "TV", is_restricted=True)])
+        assert client.play_track("X") is False
+
+    def test_device_list_unavailable_still_tries_the_remembered_one(self, monkeypatch):
+        client, sp = self._client(monkeypatch, None)
+        client._relink["device_id"] = "dev1"
+        assert client.play_track("X") is True and sp.started_on == ["dev1"]
+
+    def test_queueing_uses_the_same_fallback(self, monkeypatch):
+        client, sp = self._client(monkeypatch, [_device("mac", "Tim’s MacBook Pro (2)")])
+        queued_on = []
+
+        def add_to_queue(uri, **kwargs):
+            if "device_id" not in kwargs:
+                import spotipy
+                raise spotipy.SpotifyException(404, -1, "x", reason="NO_ACTIVE_DEVICE")
+            queued_on.append(kwargs["device_id"])
+
+        sp.add_to_queue = add_to_queue
+        assert client.queue_track("X") is True and queued_on == ["mac"]
+
+
 class TestFailedPoll:
     def test_failed_poll_is_no_information_not_stopped(self):
         class Broken(FakeSp):

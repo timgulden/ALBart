@@ -114,7 +114,7 @@ python3 -m venv .venv
 ```bash
 launcher/install.sh --dock
 ```
-Builds `/Applications/ALBart.app` with the ALBart icon and adds it to the Dock. Clicking it runs `./start` in a Terminal window if the DJ server is not already running, then opens the Control Center in the browser; stop everything with Ctrl+C in that window. Pass another path ending in `.app` to build it elsewhere, and re-run the script after moving the checkout, since the app records the checkout's path. The first launch asks to let ALBart control Terminal.
+Builds `/Applications/ALBart.app` with the ALBart icon and adds it to the Dock. Clicking it opens Spotify in the background if it is not running (or says so if Spotify is not installed), runs `./start` in a Terminal window if the DJ server is not already running, then opens the Control Center in the browser; stop everything with Ctrl+C in that window. Pass another path ending in `.app` to build it elsewhere, and re-run the script after moving the checkout, since the app records the checkout's path. The first launch asks to let ALBart control Terminal.
 
 ### Build the Database
 ```bash
