@@ -104,6 +104,18 @@ The Listener provides rich live embeddings (shifting within a song). The DJ cont
 pip install -r requirements.txt
 ```
 
+On a Homebrew Python, which refuses system-wide installs, use a virtual environment in the checkout instead. `./start` uses `.venv` (or `venv`) on its own when it finds one, without activating it:
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+### Launcher (macOS)
+```bash
+launcher/install.sh --dock
+```
+Builds `/Applications/ALBart.app` with the ALBart icon and adds it to the Dock. Clicking it runs `./start` in a Terminal window if the DJ server is not already running, then opens the Control Center in the browser; stop everything with Ctrl+C in that window. Pass another path ending in `.app` to build it elsewhere, and re-run the script after moving the checkout, since the app records the checkout's path. The first launch asks to let ALBart control Terminal.
+
 ### Build the Database
 ```bash
 export SPOTIPY_CLIENT_ID="your_client_id"

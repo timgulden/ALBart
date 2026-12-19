@@ -5,6 +5,15 @@ set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
 
+# Use the checkout's virtual environment when it has one (.venv or venv), so
+# python3 below finds the installed packages without activating it first.
+for venv in .venv venv; do
+    if [[ -x "$venv/bin/python3" ]]; then
+        export PATH="$DIR/$venv/bin:$PATH"
+        break
+    fi
+done
+
 # Load environment variables (.env)
 if [[ -f .env ]]; then
     set -a
