@@ -37,7 +37,9 @@ from albart.core.commands import (
     FindNeighborsCommand,
     IngestTrackCommand,
     PlayTrackCommand,
+    QueueTrackCommand,
     ResumePlaybackCommand,
+    TrackStartedCommand,
     UpdateOrbitPositionCommand,
 )
 from albart.core.navigation import (
@@ -50,6 +52,7 @@ from albart.core.navigation import (
     on_skip,
     on_poll_tick,
     on_track_played,
+    on_track_queued,
 )
 from albart.core.orbit_logic import transit_done
 from albart.core.state import DJState, PlaybackSnapshot
@@ -586,18 +589,38 @@ class Engine:
         result = on_track_played(state, track_id, now)
         state = result.state
         try:
-            title, artist = self._get_track_display(track_id)
-            name = f"{title} — {artist}" if title else track_id
-            suffix = f" ═══ {result.log_message}" if result.log_message else ""
-            logger.info(
-                "▶  %s%s  [played: %d / %d]%s",
-                prefix, name, len(state.played), state.total_tracks, suffix,
-            )
+            self._announce_play(state, track_id, prefix, result.log_message)
             state = self._execute_commands(state, result.commands, live_emb, now)
             state = self._check_orbit_arrival(state, track_id, now)
         except Exception:
             logger.exception("Follow-up after starting %s failed — the track is playing", track_id)
         return state, result.log_message
+
+    def _announce_play(self, state: DJState, track_id: str, prefix: str,
+                       label: Optional[str]) -> None:
+        """The log line for a track that has started."""
+        title, artist = self._get_track_display(track_id)
+        name = f"{title} — {artist}" if title else track_id
+        suffix = f" ═══ {label}" if label else ""
+        logger.info(
+            "▶  %s%s  [played: %d / %d]%s",
+            prefix, name, len(state.played), state.total_tracks, suffix,
+        )
+
+    def _execute_queue(self, state: DJState, cmd: QueueTrackCommand) -> DJState:
+        """Hand the pick to the player's queue.  A failure changes nothing:
+        the logic tries again, and starts the pick directly at the end."""
+        state = self._apply_queued(state)
+        if state.stop_requested or not state.dj_active or state.next_pick != cmd.track_id:
+            return state            # paused, stopped or re-picked meanwhile
+        if not hasattr(self._playback, "queue_track"):
+            logger.info("This player has no queue — tracks are started directly")
+            return state.model_copy(update={"queue_ahead": False})
+        if not self._playback.queue_track(cmd.track_id):
+            return state
+        title, artist = self._get_track_display(cmd.track_id)
+        logger.info("Queued next: %s", f"{title} — {artist}" if title else cmd.track_id)
+        return on_track_queued(state, cmd.track_id)
 
     def _execute_commands(
         self,
@@ -615,6 +638,10 @@ class Engine:
                 if state.stop_requested or not state.dj_active:
                     logger.info("Play of %s dropped — the DJ was paused or stopped meanwhile", cmd.track_id)
                     continue
+                if cmd.flush_queue and hasattr(self._playback, "clear_queued"):
+                    # Our earlier pick is in the player's queue and would
+                    # play after this track: take it out first.
+                    self._playback.clear_queued()
                 if self._playback.play_track(cmd.track_id):
                     self._started_track = cmd.track_id
                     state, _ = self._record_play(
@@ -626,6 +653,17 @@ class Engine:
                         # rather than picking again (which would consume
                         # orbit steps).
                         state = state.model_copy(update={"next_pick": cmd.track_id})
+
+            elif isinstance(cmd, QueueTrackCommand):
+                state = self._execute_queue(state, cmd)
+
+            elif isinstance(cmd, TrackStartedCommand):
+                self._announce_play(state, cmd.track_id, "QUEUED → ", cmd.label)
+                try:
+                    state = self._check_orbit_arrival(state, cmd.track_id, now)
+                except Exception:
+                    logger.exception("Follow-up after %s started failed — the track is playing",
+                                     cmd.track_id)
 
             elif isinstance(cmd, FindNeighborsCommand):
                 state = self._execute_find_neighbors(state, cmd, live_emb, now)

@@ -74,7 +74,9 @@ Behaviours learned the hard way. Code touching playback must hold up under all o
 - **Relinking**: asking Spotify to play track ID X often results in it reporting a different ID Y for the same recording, with no `linked_from`. `SpotifyClient._canonical_id` maps Y back to X (ISRC, else title + artist + duration). Never compare a raw Spotify ID against a library ID without it.
 - **Vanishing session**: when a track ends or a device sleeps, `current_playback()` returns nothing at all — different from a user pause, which still reports the track with `is_playing=False`.
 - **No active device**: play/resume calls fail with `NO_ACTIVE_DEVICE` after idle periods. The client retries on the last device it saw; a freshly started client has seen none, so the first play after a restart needs an active device.
-- **Track end**: Spotify stops at `progress_ms=0, is_playing=False` on the finished track; it does not advance by itself. The DJ must start the next track before the current one ends.
+- **Track end**: with nothing in its queue Spotify stops at `progress_ms=0, is_playing=False`; it does not advance by itself. It stops on the last track that was started *directly*, which is not always the one that just finished.
+- **The queue** (measured with `tools/queue_experiment.py` on a Connect speaker, 2026-12-07): a queued track starts by itself when the current one ends, within about a second, even when queued only 7 s before the end, and survives a pause. A direct play does *not* clear the queue, and the API cannot remove a queued track: "next" moves on to it. "Next" immediately followed by a direct play leaves the direct track playing and the queue empty (the queued track is reported for a few hundred ms). "Next" with an empty queue on a stopped player does nothing. A queued track is relinked like any other. Other devices (desktop app, TV) are untested.
+- **Handover**: the DJ hands its pick to the queue about 20 s before the end (`QueueTrackCommand`, `DJState.queued_pick`) and Spotify changes track; the poll that reports the queued track records the play. Queued late on purpose, so skip / new set / mood changes earlier in the track need nothing taken back. Any direct play while a pick is queued clears it first (`PlayTrackCommand.flush_queue`). If queueing fails the pick is started directly ~2 s before the end, as before; if Spotify does not advance to a queued track, recovery starts it after 10 s and queue-ahead is off for the rest of the session (`queue_ahead`).
 - **Network**: polls fail intermittently (connection resets, timeouts). A failed poll is "no information", not "playback stopped".
 - **Auth**: refresh tokens expire. `python3 tools/spotify_login.py` re-authorizes. The redirect URI must use `127.0.0.1`, not `localhost`.
 - **Polling is 5 s**: anything that must happen "at the end of the track" is decided from an extrapolated progress estimate.
@@ -174,7 +176,7 @@ ALBart/
     effects/                  # Side effects — all I/O lives here
       database.py             # PostgreSQL + pgvector client
       playback.py             # Playback interface the engine depends on
-      spotify.py              # Spotify playback control (relinking, device fallback)
+      spotify.py              # Spotify playback control (relinking, device fallback, queue)
       ingest.py               # Ingestion of one track (live capture, catch-up)
       catchup.py              # Startup catch-up from the listening history
       umap_projector.py       # Parametric 512D → 25D projection

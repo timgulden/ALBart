@@ -19,6 +19,8 @@ from albart.core.commands import (
     FindNeighborsCommand,
     LogicResult,
     PlayTrackCommand,
+    QueueTrackCommand,
+    TrackStartedCommand,
     UpdateOrbitPositionCommand,
 )
 from albart.core.neighbor import build_neighbor_query
@@ -43,9 +45,16 @@ ENDED_RECOVERY_SECONDS = 10.0
 START_SETTLE_SECONDS = 20.0
 # Start the pending pick when this little of the current track remains.
 PLAY_LEAD_MS = 2000
-# Normal mode picks the next track once this little remains.  More than two
-# poll intervals, so a pick always exists well before the track ends.
-PICK_WINDOW_MS = 12000
+# Normal mode picks the next track once this little remains.  Several poll
+# intervals, so a pick exists — and is in Spotify's queue — well before the
+# track ends.
+PICK_WINDOW_MS = 20000
+# A pending pick is handed to Spotify's queue once this little remains, so
+# Spotify changes track by itself.  Late on purpose: until then a skip, a new
+# set or a change of mood needs no queued track taken back.  Too close to the
+# end it is not attempted any more; the pick is started directly instead.
+QUEUE_LEAD_MS = PICK_WINDOW_MS
+QUEUE_MIN_MS = 5000
 # When candidates run out, forget the play history except the most recent.
 RECENT_KEEP = 20
 # Last resort before ignoring the mood: only the last few tracks stay excluded,
@@ -65,6 +74,24 @@ def _remaining_ms(playback: PlaybackSnapshot, now: float) -> int:
     elapsed = now - playback.snapshot_time if playback.is_playing else 0.0
     estimated_progress = playback.progress_ms + int(elapsed * 1000)
     return max(0, playback.duration_ms - estimated_progress)
+
+
+def _play(state: DJState, track_id: str) -> PlayTrackCommand:
+    """Start a track directly — taking our queued pick out of Spotify's
+    queue first if there is one, or it would play after this track."""
+    return PlayTrackCommand(track_id=track_id, flush_queue=state.queued_pick is not None)
+
+
+def _should_queue(state: DJState, playback: PlaybackSnapshot, now: float) -> bool:
+    """Is it time to hand the pending pick to Spotify's queue?"""
+    return (
+        state.queue_ahead
+        and state.dj_active
+        and state.next_pick is not None
+        and state.queued_pick is None
+        and playback.is_playing
+        and QUEUE_MIN_MS <= _remaining_ms(playback, now) <= QUEUE_LEAD_MS
+    )
 
 
 def _noop(state: DJState) -> LogicResult:
@@ -136,6 +163,14 @@ def on_poll_tick(
     last_tid = state.history[-1]
     commands.append(BroadcastToMapCommand(track_id=last_tid))
 
+    # ── Spotify moved on to the pick we queued ───────────────────────
+    if (
+        playback.ok
+        and state.queued_pick is not None
+        and playback.current_track_id == state.queued_pick
+    ):
+        return _on_queued_track_started(state, playback, now)
+
     # ── Paused / Spotify Control mode: don't pick or auto-resume ───
     if not state.dj_active:
         if state.idle_since is not None:
@@ -184,6 +219,10 @@ def on_poll_tick(
         )
         if vanished:
             wait = IDLE_RECOVERY_SECONDS
+        elif state.queued_pick is not None:
+            # Spotify should be moving on to the queued track: give it time
+            # before concluding that it will not.
+            wait = ENDED_RECOVERY_SECONDS
         elif now - state.last_play_time < START_SETTLE_SECONDS or not saw_it_playing:
             # Either we just started it, or we never saw it playing (the
             # user started or restarted something and it is still loading,
@@ -195,13 +234,18 @@ def on_poll_tick(
             return LogicResult(state=state, commands=commands)
         # Reset the timer so a failed attempt is retried at this pace.
         state = state.model_copy(update={"idle_since": now})
+        message = "Playback stopped — starting next track"
+        if ended and state.queued_pick is not None and state.queue_ahead:
+            state = state.model_copy(update={"queue_ahead": False})
+            message = ("Spotify did not move on to the queued track — starting it "
+                       "directly; tracks are started directly from now on")
         if state.next_pick is not None:
             # The pick stays pending until the play succeeds
             # (on_track_played clears it), so a failed play is retried.
             return LogicResult(
                 state=state,
-                commands=[PlayTrackCommand(track_id=state.next_pick)],
-                log_message="Playback stopped — starting next track",
+                commands=[_play(state, state.next_pick)],
+                log_message=message,
             )
         result = _initiate_pick(state, now, commands)
         return result.model_copy(update={
@@ -223,6 +267,9 @@ def on_poll_tick(
     remaining = _remaining_ms(playback, now)
 
     if state.next_pick is not None:
+        if state.queued_pick is not None:
+            # In Spotify's queue: Spotify starts it when this track ends.
+            return LogicResult(state=state, commands=commands)
         track_changed = (
             state.monitored_track is not None
             and current != state.monitored_track
@@ -240,8 +287,10 @@ def on_poll_tick(
             # the next tick instead of being forgotten.
             return LogicResult(
                 state=state,
-                commands=[PlayTrackCommand(track_id=state.next_pick)],
+                commands=[_play(state, state.next_pick)],
             )
+        if _should_queue(state, playback, now):
+            commands.append(QueueTrackCommand(track_id=state.next_pick))
         return LogicResult(state=state, commands=commands)
 
     # ── Decide whether it's time to pick ─────────────────────────────
@@ -277,10 +326,16 @@ def _follow_manual_change(
     if just_played and current in state.history[-2:-1]:
         return None     # stale poll: Spotify still reports the track before ours
     had_pick = state.next_pick is not None
-    state = on_pick_failed(state) if had_pick else state
+    if state.queued_pick is not None:
+        # Our pick is in Spotify's queue and plays after the user's track
+        # whatever we do, so it stays the pick.
+        note = " (the queued pick stays next)"
+        state = state.model_copy(update={"monitored_track": current, "monitor_start": now})
+    else:
+        note = " (pending pick dropped)" if had_pick else ""
+        state = on_pick_failed(state) if had_pick else state
+        state = state.model_copy(update={"next_pick": None, "monitored_track": None})
     state = state.model_copy(update={
-        "next_pick": None,
-        "monitored_track": None,
         "played": state.played | {current},
         "history": (*state.history, current),
         "last_hop_time": now,
@@ -288,8 +343,41 @@ def _follow_manual_change(
     return LogicResult(
         state=state,
         commands=[BroadcastToMapCommand(track_id=current)],
-        log_message=f"Manual change: {current}" + (" (pending pick dropped)" if had_pick else ""),
+        log_message=f"Manual change: {current}{note}",
     )
+
+
+def _on_queued_track_started(
+    state: DJState,
+    playback: PlaybackSnapshot,
+    now: float,
+) -> LogicResult:
+    """Spotify moved on to the pick we queued: the same book-keeping as a
+    play we started ourselves, with the real playback position kept."""
+    track_id = state.queued_pick
+    assert track_id is not None
+    # A different pick may have been made since (the "Next" button): it is
+    # still to come, after this track.
+    later_pick = state.next_pick if state.next_pick != track_id else None
+    result = on_track_played(state, track_id, now)
+    state = result.state.model_copy(update={"playback": playback})
+    if later_pick is not None:
+        state = state.model_copy(update={
+            "next_pick": later_pick,
+            "monitored_track": track_id,
+            "monitor_start": now,
+        })
+    return LogicResult(
+        state=state,
+        commands=[*result.commands,
+                  TrackStartedCommand(track_id=track_id, label=result.log_message)],
+    )
+
+
+def on_track_queued(state: DJState, track_id: str) -> DJState:
+    """Spotify accepted a track into its queue: it plays after the current
+    one, so from here on the pick is not started directly at the end."""
+    return state.model_copy(update={"queued_pick": track_id})
 
 
 def _initiate_pick(
@@ -485,7 +573,7 @@ def on_neighbors_found(
     if state.play_now:
         return LogicResult(
             state=state,
-            commands=[PlayTrackCommand(track_id=next_tid)],
+            commands=[_play(state, next_tid)],
         )
     stalled = state.idle_since is not None and state.idle_was_playing
     playback = state.playback
@@ -497,8 +585,10 @@ def on_neighbors_found(
     if stalled or ending:
         return LogicResult(
             state=state,
-            commands=[PlayTrackCommand(track_id=next_tid)],
+            commands=[_play(state, next_tid)],
         )
+    if _should_queue(state, playback, now):
+        return LogicResult(state=state, commands=[QueueTrackCommand(track_id=next_tid)])
 
     return LogicResult(state=state)
 
@@ -619,6 +709,7 @@ def on_track_played(
             "pending_hop_type": None,
             "orbit_picked": False,
             "play_now": False,
+            "queued_pick": None,
             "playback": _fresh_playback(state, track_id, now),
             "last_play_time": now,
             "idle_since": None,
@@ -651,6 +742,9 @@ def on_track_played(
         "playback": _fresh_playback(state, track_id, now),
         "next_pick": None,
         "monitored_track": None,
+        # Started directly, the queue was emptied first; started by
+        # Spotify, this was the queued track.  Either way nothing is queued.
+        "queued_pick": None,
         "last_play_time": now,
         "orbit_before_pick": None,
         "hop_time_before_pick": None,
@@ -686,7 +780,7 @@ def on_skip(state: DJState, now: float) -> LogicResult:
     if state.next_pick is not None:
         return LogicResult(
             state=state,
-            commands=[PlayTrackCommand(track_id=state.next_pick)],
+            commands=[_play(state, state.next_pick)],
             log_message="Skip — starting the pending pick",
         )
     result = _initiate_pick(state, now, [])
@@ -768,7 +862,7 @@ def on_override(
     })
     return LogicResult(
         state=state,
-        commands=[PlayTrackCommand(track_id=track_id)],
+        commands=[_play(state, track_id)],
         log_message=f"Override: {track_id}",
     )
 

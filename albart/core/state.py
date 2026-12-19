@@ -138,6 +138,14 @@ class DJState(BaseModel, frozen=True):
     monitor_start: float = 0.0             # when monitoring began
     pending_hop_type: str | None = None    # "NEW SET", "ORBIT DWELL", "ORBIT TRANSIT", or None
     orbit_picked: bool = False
+    # The pick that has been handed to Spotify's queue.  Spotify will play
+    # it after the current track whatever we do next, so it stays set until
+    # it starts or is taken out of the queue again.
+    queued_pick: str | None = None
+    # Hand picks to Spotify's queue (it changes track by itself) rather than
+    # starting them directly at the end.  Turned off for the session if
+    # Spotify fails to advance to a queued track.
+    queue_ahead: bool = True
     # The user asked for the next track now (skip / new set): the pick being
     # made is started as soon as it is found instead of at the track's end.
     play_now: bool = False

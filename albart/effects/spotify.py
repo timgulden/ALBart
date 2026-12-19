@@ -60,7 +60,7 @@ class SpotifyClient:
     # frozen, so this is a mutable holder rather than plain attributes.
     _relink: dict = field(
         default_factory=lambda: {
-            "requested": None, "aliases": {}, "checked": set(),
+            "requested": None, "queued": None, "aliases": {}, "checked": set(),
             "device_id": None, "device_name": None,
             # (title, artist) of tracks seen in polls, so nothing has to be
             # looked up one by one — Spotify rate-limits /tracks quickly.
@@ -132,46 +132,51 @@ class SpotifyClient:
         remember the alias.
         """
         reported = item.get("id")
-        requested = self._relink["requested"]
-        if not reported or reported == requested:
+        # What we started, and what we put in the queue to follow it.
+        expected = [t for t in (self._relink["requested"], self._relink["queued"]) if t]
+        if not reported or reported in expected:
             return reported
         aliases = self._relink["aliases"]
         if reported in aliases:
             return aliases[reported]
-        if not requested:
-            return reported
+        # First by title and artist, which needs no API call: the poll
+        # gave us the reported track, the library knows the expected ones.
+        here = self._describe(reported)
+        for wanted in expected:
+            asked = self._describe(wanted)
+            if here and asked and recording_key(*here) == recording_key(*asked):
+                aliases[reported] = wanted
+                logger.info("Spotify relinked %s → %s; treating as the same track",
+                            wanted, reported)
+                return wanted
+        for wanted in expected:
+            if self._same_by_isrc(reported, wanted):
+                return wanted
+        return reported
+
+    def _same_by_isrc(self, reported: str, requested: str) -> bool:
+        """Compare the recordings themselves, once per pair.  A failure is
+        not retried on every poll: when Spotify is rate-limiting, that
+        would be a request every five seconds for hours."""
+        import time
         pair = (reported, requested)
         if pair in self._relink["checked"]:
-            return reported
-
-        # First by title and artist, which needs no API call: the poll
-        # gave us the reported track, the library knows the requested one.
-        here, asked = self._describe(reported), self._describe(requested)
-        if here and asked and recording_key(*here) == recording_key(*asked):
-            aliases[reported] = requested
-            self._relink["checked"].add(pair)
-            logger.info("Spotify relinked %s → %s; treating as the same track",
-                        requested, reported)
-            return requested
-
-        # Otherwise compare the recordings themselves (ISRC).  A failure is
-        # not retried on every poll: when Spotify is rate-limiting, that
-        # would be a request every five seconds for hours.
-        import time
+            return False
         if time.monotonic() < self._relink["retry_at"].get(pair, 0.0):
-            return reported
+            return False
         try:
-            if _same_recording(self.sp.track(reported), self.sp.track(requested)):
-                aliases[reported] = requested
-                logger.info("Spotify relinked %s → %s; treating as the same track",
-                            requested, reported)
+            same = _same_recording(self.sp.track(reported), self.sp.track(requested))
         except Exception as e:
             self._relink["retry_at"][pair] = time.monotonic() + LOOKUP_RETRY_SECONDS
             logger.warning("Relink check failed for %s (next try in %d min): %s",
                            reported, LOOKUP_RETRY_SECONDS // 60, e)
-            return reported
+            return False
         self._relink["checked"].add(pair)
-        return aliases.get(reported, reported)
+        if same:
+            self._relink["aliases"][reported] = requested
+            logger.info("Spotify relinked %s → %s; treating as the same track",
+                        requested, reported)
+        return same
 
     def set_library_lookup(self, lookup) -> None:
         """``lookup(track_id) -> (title, artist) | None`` from the library."""
@@ -211,6 +216,31 @@ class SpotifyClient:
         release of a recording the library already has)."""
         if reported_id != library_id:
             self._relink["aliases"][reported_id] = library_id
+
+    def queue_track(self, track_id: str) -> bool:
+        """Put a track in Spotify's queue: it plays when the current track
+        ends, without anything further from us."""
+        uri = f"spotify:track:{track_id}"
+        try:
+            self._with_device_fallback(lambda **kw: self.sp.add_to_queue(uri, **kw))
+            self._relink["queued"] = track_id
+            return True
+        except Exception as e:
+            logger.warning("Could not queue %s: %s", track_id, e)
+            return False
+
+    def clear_queued(self) -> None:
+        """Take the track we queued out of Spotify's queue again.
+
+        The API cannot remove a queued track; "next" moves on to it, and
+        the direct play that follows replaces it at once.  Best effort: with
+        nothing queued or no device, "next" does nothing that matters.
+        """
+        self._relink["queued"] = None
+        try:
+            self.sp.next_track()
+        except Exception as e:
+            logger.info("Could not clear the queued track (%s) — carrying on", e)
 
     def play_track(self, track_id: str) -> bool:
         """Start playing a track on the currently active Spotify device.

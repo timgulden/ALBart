@@ -56,6 +56,7 @@ class TestKeepsPlaying:
 
     def test_failed_plays_are_retried_until_one_succeeds(self, rig):
         rig.playback.play_ok = False
+        rig.playback.queue_ok = False      # the device takes nothing at all
         run(rig, 400)          # track ends; every play attempt fails
         assert rig.playback.plays == []
         rig.playback.play_ok = True
@@ -167,9 +168,11 @@ class TestReviewFindings:
     """Scenarios found by the independent review of the audit fixes."""
 
     def test_next_track_starts_just_before_the_current_one_ends(self, rig, caplog):
-        """The designed transition, not stall recovery after the fact."""
+        """Without the queue, the designed transition is a direct start just
+        before the end — not stall recovery after the fact."""
         import logging
         caplog.set_level(logging.INFO)
+        rig.playback.queue_ok = False
         starts = []
         real_play = rig.playback.play_track
 
@@ -306,6 +309,97 @@ def fresh_engine(monkeypatch, tmp_path):
     playback = FakePlayback(clock)
     engine = Engine(FakeDB(), playback, FakeBroadcast(), FakeUDP())
     return SimpleNamespace(engine=engine, playback=playback, clock=clock)
+
+
+class TestQueueAhead:
+    """The next pick goes into Spotify's queue shortly before the end and
+    Spotify changes track by itself."""
+
+    def _count_direct_plays(self, rig) -> list:
+        direct, real_play = [], rig.playback.play_track
+
+        def play(tid):
+            direct.append(tid)
+            return real_play(tid)
+
+        rig.playback.play_track = play
+        return direct
+
+    def test_spotify_changes_track_by_itself(self, rig, caplog):
+        import logging
+        caplog.set_level(logging.INFO)
+        direct = self._count_direct_plays(rig)
+        run(rig, 1000)
+        assert len(rig.playback.plays) >= 4
+        assert direct == []                                   # never started by us
+        assert rig.playback.queued == rig.playback.plays      # each queued exactly once
+        state = rig.engine.get_snapshot()
+        assert state.history == ("t0", *rig.playback.plays)
+        assert rig.playback.queue == [] or state.queued_pick == rig.playback.queue[0]
+        assert "QUEUED →" in caplog.text
+
+    def test_pick_is_queued_late_not_at_the_start_of_the_track(self, rig):
+        run(rig, 170)                  # 30 s of a 200 s track left
+        assert rig.playback.queued == []
+        run(rig, 20)
+        assert len(rig.playback.queued) == 1
+
+    def test_device_that_ignores_the_queue_gets_direct_starts(self, rig, caplog):
+        import logging
+        caplog.set_level(logging.INFO)
+        rig.playback.advance_ok = False
+        run(rig, 230)                  # the track ended; nothing followed by itself
+        state = rig.engine.get_snapshot()
+        assert len(state.history) == 2 and rig.playback.is_playing
+        assert state.queue_ahead is False and rig.playback.queue == []
+        assert "did not move on to the queued track" in caplog.text
+        run(rig, 600)
+        assert len(rig.engine.get_snapshot().history) >= 4
+        assert len(rig.playback.queued) == 1                 # never tried again
+
+    def test_skip_with_a_queued_pick_plays_it_once(self, rig):
+        run(rig, 190)
+        pick = rig.engine.get_snapshot().queued_pick
+        assert pick is not None
+        assert rig.engine.skip() == pick
+        state = rig.engine.get_snapshot()
+        assert state.history == ("t0", pick) and state.queued_pick is None
+        assert rig.playback.queue == []                      # it will not play again
+        run(rig, 230)
+        assert rig.engine.get_snapshot().history[:2] == ("t0", pick)
+        assert rig.engine.get_snapshot().history[2] != pick
+
+    def test_new_set_with_a_queued_pick_takes_it_out_of_the_queue(self, rig):
+        run(rig, 190)
+        assert rig.engine.get_snapshot().queued_pick is not None
+        started = rig.engine.new_set()
+        state = rig.engine.get_snapshot()
+        assert started is not None and state.history[-1] == started
+        assert state.queued_pick is None and rig.playback.queue == []
+
+    def test_manual_change_with_a_queued_pick_is_followed_by_that_pick(self, rig):
+        run(rig, 190)
+        pick = rig.engine.get_snapshot().queued_pick
+        rig.playback.play_track("t20")       # the user puts something on in Spotify
+        run(rig, 10)
+        state = rig.engine.get_snapshot()
+        assert state.history[-1] == "t20" and state.next_pick == pick
+        run(rig, 200)                        # the user's track ends: our pick follows
+        assert rig.engine.get_snapshot().history[:3] == ("t0", "t20", pick)
+        assert rig.playback.queued.count(pick) == 1
+
+    def test_queue_refused_falls_back_to_a_direct_start(self, rig):
+        rig.playback.queue_ok = False
+        run(rig, 420)
+        assert len(rig.playback.plays) >= 2 and rig.playback.queued == []
+
+    def test_queued_track_that_starts_while_the_dj_is_paused_is_still_recorded(self, rig):
+        run(rig, 190)
+        pick = rig.engine.get_snapshot().queued_pick
+        rig.engine.update_param("dj_active", False)
+        run(rig, 20)
+        state = rig.engine.get_snapshot()
+        assert state.history[-1] == pick and state.queued_pick is None
 
 
 class TestSeeding:
@@ -508,7 +602,8 @@ class TestRequestsRunOnThePollLoop:
         assert rig.engine.get_snapshot().next_pick == pick
         rig.playback.play_ok = True
         run(rig, 30)
-        assert rig.playback.plays == [pick]
+        assert set(rig.playback.plays) == {pick}
+        assert rig.engine.get_snapshot().history[-1] == pick
 
     def test_requests_on_a_stopped_engine_return_at_once(self, rig):
         rig.engine.request_stop()

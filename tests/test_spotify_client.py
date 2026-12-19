@@ -23,6 +23,18 @@ class FakeSp:
     def start_playback(self, **kwargs):
         return None
 
+    queued: list = []
+    next_calls = 0
+    next_fails = False
+
+    def add_to_queue(self, uri, **kwargs):
+        self.queued = [*self.queued, uri]
+
+    def next_track(self, **kwargs):
+        self.next_calls += 1
+        if self.next_fails:
+            raise ConnectionError("no active device")
+
 
 def _item(track_id, name="Song", artist="Artist", duration_ms=200_000, isrc=None):
     item = {
@@ -192,6 +204,30 @@ class TestNoPerTrackLookups:
         client.poll_playback()
         assert client.get_track_metadata("Y") == ("Song", "Artist")
         assert sp.track_calls == 0
+
+    def test_queued_track_that_spotify_relinks_is_recognised(self):
+        """Seen live: a queued track comes back under its remaster's ID."""
+        sp = Limited(_playback(_item("A", name="First", artist="One")))
+        client = SpotifyClient(sp=sp)
+        client.set_library_lookup(
+            lambda tid: {"X": ("Holiday Flight", "Art Pepper")}.get(tid))
+        client.play_track("A")
+        assert client.queue_track("X")
+        assert sp.queued == ["spotify:track:X"]
+        assert client.poll_playback().current_track_id == "A"
+        sp.playback = _playback(_item("Y", name="Holiday Flight - Remastered 2025",
+                                      artist="Art Pepper"))
+        assert client.poll_playback().current_track_id == "X"
+        assert sp.track_calls == 0
+
+    def test_clearing_the_queue_is_best_effort(self):
+        sp = Limited(_playback(_item("A")))
+        client = SpotifyClient(sp=sp)
+        client.queue_track("X")
+        client.clear_queued()
+        assert sp.next_calls == 1
+        sp.next_fails = True
+        client.clear_queued()          # no device, nothing queued: no exception
 
     def test_track_object_of_a_playing_track_is_kept_for_ingestion(self):
         item = _item("Y", name="Song", artist="Artist")

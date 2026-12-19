@@ -114,14 +114,30 @@ class FakePlayback:
         self.progress_ms = 0
         self.duration_ms = 200_000
         self.on_poll = None        # optional hook called inside poll_playback
+        # Spotify's queue: a queued track starts by itself when the current
+        # one ends.  ``plays`` lists every track that started, either way.
+        self.queue: list[str] = []
+        self.queued: list[str] = []          # everything ever queued
+        self.queue_ok = True
+        self.advance_ok = True               # False: the device ignores its queue
+        self.context: str | None = None      # the last track started directly
 
     def _advance(self) -> None:
         if self.is_playing:
             self.progress_ms = int((self.clock.now - self.started_at) * 1000)
             if self.progress_ms >= self.duration_ms:
-                # Finished with nothing queued: stopped at 0:00.
+                if self.queue and self.advance_ok:
+                    # Spotify moves on to the queued track by itself.
+                    self.started_at += self.duration_ms / 1000.0
+                    self.current = self.queue.pop(0)
+                    self.plays.append(self.current)
+                    self.progress_ms = int((self.clock.now - self.started_at) * 1000)
+                    return
+                # Finished with nothing queued: stopped at 0:00 — on the
+                # last track that was started directly, as Spotify does.
                 self.is_playing = False
                 self.progress_ms = 0
+                self.current = self.context or self.current
 
     def poll_playback(self) -> PlaybackSnapshot:
         if self.on_poll:
@@ -145,10 +161,27 @@ class FakePlayback:
             return False
         self.plays.append(track_id)
         self.current = track_id
+        self.context = track_id
         self.is_playing = True
         self.progress_ms = 0
         self.started_at = self.clock.now
         return True
+
+    def queue_track(self, track_id: str) -> bool:
+        if not self.queue_ok or self.current is None:
+            return False
+        self.queue.append(track_id)
+        self.queued.append(track_id)
+        return True
+
+    def clear_queued(self) -> None:
+        """Spotify's "next": moves on to the queued track, if there is one."""
+        if self.queue:
+            self.current = self.queue.pop(0)
+            self.plays.append(self.current)
+            self.is_playing = True
+            self.progress_ms = 0
+            self.started_at = self.clock.now
 
     def drop_session(self) -> None:
         """The device went away: Spotify reports no playback at all."""

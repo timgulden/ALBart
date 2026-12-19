@@ -14,6 +14,8 @@ from albart.core.commands import (
     BroadcastToMapCommand,
     FindNeighborsCommand,
     PlayTrackCommand,
+    QueueTrackCommand,
+    TrackStartedCommand,
 )
 from albart.core.navigation import (
     ENDED_RECOVERY_SECONDS,
@@ -24,6 +26,7 @@ from albart.core.navigation import (
     on_override,
     on_poll_tick,
     on_track_played,
+    on_track_queued,
 )
 from albart.core.state import (
     DJState,
@@ -78,6 +81,107 @@ def base():
 @pytest.fixture
 def rng():
     return np.random.default_rng(0)
+
+
+def queues(result):
+    return [c.track_id for c in result.commands if isinstance(c, QueueTrackCommand)]
+
+
+class TestQueueAhead:
+    """The pick is handed to Spotify's queue; every branch still leads to
+    the next track."""
+
+    @pytest.fixture
+    def picked(self, base):
+        return base.model_copy(update={"next_pick": "t2", "monitored_track": "t1"})
+
+    def test_pick_is_queued_when_the_end_is_near(self, picked):
+        assert queues(on_poll_tick(picked, pb(150_000, t=1000.0), now=1000.0)) == []
+        result = on_poll_tick(picked, pb(185_000, t=1000.0), now=1000.0)
+        assert queues(result) == ["t2"] and plays(result) == []
+
+    def test_too_close_to_the_end_it_is_started_directly_instead(self, picked):
+        result = on_poll_tick(picked, pb(197_000, t=1000.0), now=1000.0)
+        assert queues(result) == [] and plays(result) == []
+        result = on_poll_tick(picked, pb(198_500, t=1000.0), now=1000.0)
+        assert plays(result) == ["t2"] and not result.commands[0].flush_queue
+
+    def test_queue_that_was_refused_is_retried_then_started_directly(self, picked):
+        # The engine never confirmed the queueing: state is unchanged.
+        assert queues(on_poll_tick(picked, pb(185_000, t=1000.0), now=1000.0)) == ["t2"]
+        assert queues(on_poll_tick(picked, pb(190_000, t=1005.0), now=1005.0)) == ["t2"]
+        assert plays(on_poll_tick(picked, pb(198_500, t=1013.0), now=1013.0)) == ["t2"]
+
+    def test_queued_pick_is_not_also_started_directly(self, picked):
+        state = on_track_queued(picked, "t2")
+        result = on_poll_tick(state, pb(199_000, t=1000.0), now=1000.0)
+        assert plays(result) == [] and queues(result) == []
+
+    def test_queued_pick_starting_is_recorded_as_a_play(self, picked):
+        state = on_track_queued(picked, "t2")
+        result = on_poll_tick(state, pb(1_500, t=1005.0, track="t2"), now=1005.0)
+        assert result.state.history == ("t0", "t1", "t2")
+        assert result.state.next_pick is None and result.state.queued_pick is None
+        assert result.state.playback.progress_ms == 1_500         # the real position
+        assert [c.track_id for c in result.commands if isinstance(c, TrackStartedCommand)] == ["t2"]
+
+    def test_spotify_not_advancing_is_recovered_and_the_queue_given_up(self, picked):
+        """Spotify stops at 0:00 on the last track that was started
+        directly (not necessarily the one that just ended)."""
+        state = on_track_queued(picked, "t2")
+        state = on_poll_tick(state, pb(195_000, t=1000.0), now=1000.0).state
+        result = on_poll_tick(state, ended(1005.0, track="t0"), now=1005.0)
+        assert plays(result) == []                 # may still be changing track
+        assert result.state.history == ("t0", "t1")    # and it is no manual change
+        result = on_poll_tick(result.state, ended(1010.0, track="t0"), now=1010.0)
+        assert plays(result) == []
+        result = on_poll_tick(result.state, ended(1015.0, track="t0"),
+                              now=1005.0 + ENDED_RECOVERY_SECONDS)
+        assert plays(result) == ["t2"] and result.commands[0].flush_queue
+        assert result.state.queue_ahead is False
+
+    def test_session_vanishing_with_a_queued_pick_recovers(self, picked):
+        state = on_track_queued(picked, "t2")
+        state = on_poll_tick(state, pb(150_000, t=1000.0), now=1000.0).state
+        state = on_poll_tick(state, vanished(1005.0), now=1005.0).state
+        result = on_poll_tick(state, vanished(1005.0 + IDLE_RECOVERY_SECONDS),
+                              now=1005.0 + IDLE_RECOVERY_SECONDS)
+        assert plays(result) == ["t2"] and result.commands[0].flush_queue
+        assert result.state.queue_ahead is True    # the device dropped: not the queue's fault
+
+    def test_manual_change_keeps_a_queued_pick(self, picked):
+        state = on_track_queued(picked, "t2")
+        result = on_poll_tick(state, pb(2_000, t=1005.0, track="t9"), now=1005.0)
+        assert result.state.history[-1] == "t9"
+        assert result.state.next_pick == "t2" and result.state.queued_pick == "t2"
+        # Near the end of the user's track nothing more is queued or started.
+        result = on_poll_tick(result.state, pb(199_000, t=1200.0, track="t9"), now=1200.0)
+        assert plays(result) == [] and queues(result) == []
+        result = on_poll_tick(result.state, pb(1_000, t=1205.0, track="t2"), now=1205.0)
+        assert result.state.history[-2:] == ("t9", "t2")
+
+    def test_user_pause_with_a_queued_pick_stays_quiet(self, picked):
+        state = on_track_queued(picked, "t2")
+        result = on_poll_tick(state, pb(190_000, playing=False, t=1000.0), now=1000.0)
+        result = on_poll_tick(result.state, pb(190_000, playing=False, t=1100.0), now=1100.0)
+        assert plays(result) == []
+
+    def test_direct_play_while_queued_empties_the_queue_first(self, picked):
+        state = on_track_queued(picked, "t2")
+        result = on_override(state, "t7", now=1000.0)
+        assert plays(result) == ["t7"] and result.commands[0].flush_queue
+        played = on_track_played(result.state, "t7", 1000.0).state
+        assert played.queued_pick is None
+
+    def test_later_pick_survives_the_queued_one_starting(self, picked):
+        """The "Next" button replaced the pick after it was queued."""
+        state = on_track_queued(picked, "t2").model_copy(update={"next_pick": "t5"})
+        result = on_poll_tick(state, pb(1_000, t=1005.0, track="t2"), now=1005.0)
+        assert result.state.history[-1] == "t2" and result.state.next_pick == "t5"
+
+    def test_no_queueing_when_turned_off(self, picked):
+        state = picked.model_copy(update={"queue_ahead": False})
+        assert queues(on_poll_tick(state, pb(185_000, t=1000.0), now=1000.0)) == []
 
 
 class TestTrackEnd:

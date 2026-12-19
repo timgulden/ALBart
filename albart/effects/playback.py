@@ -61,6 +61,15 @@ class PlaybackClient(Protocol):
         """
         ...
 
+    # Optional — a player with a queue.  When both exist, the DJ hands its
+    # next pick to the player shortly before the current track ends and the
+    # player changes track by itself; without them the DJ starts each track
+    # directly at the end.
+    #
+    #   queue_track(track_id) -> bool   play this after the current track
+    #   clear_queued() -> None          take that queued track out again
+    #                                   (called just before a direct play)
+
     def resume(self) -> bool:
         """Resume paused playback.  Returns True on success."""
         ...

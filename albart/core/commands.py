@@ -19,9 +19,28 @@ from albart.core.state import DJState
 # ---------------------------------------------------------------------------
 
 class PlayTrackCommand(BaseModel, frozen=True):
-    """Tell Spotify to start playing a track."""
+    """Tell Spotify to start playing a track.
+
+    ``flush_queue``: a pick of ours is sitting in Spotify's queue; take it
+    out first ("next"), or it would play after this track.
+    """
     track_id: str
-    via_queue: bool = False
+    flush_queue: bool = False
+
+
+class QueueTrackCommand(BaseModel, frozen=True):
+    """Hand the next pick to Spotify's queue, so Spotify moves on to it by
+    itself when the current track ends.  On success the engine calls
+    ``navigation.on_track_queued``; a failure changes nothing and the pick
+    is started directly at the end instead."""
+    track_id: str
+
+
+class TrackStartedCommand(BaseModel, frozen=True):
+    """Spotify started this track from its queue (the state already records
+    it): log it and do the engine's after-start book-keeping."""
+    track_id: str
+    label: str | None = None
 
 
 class ResumePlaybackCommand(BaseModel, frozen=True):
@@ -113,6 +132,8 @@ class IngestTrackCommand(BaseModel, frozen=True):
 
 Command = Union[
     PlayTrackCommand,
+    QueueTrackCommand,
+    TrackStartedCommand,
     ResumePlaybackCommand,
     BroadcastToMapCommand,
     FindNeighborsCommand,
