@@ -112,7 +112,12 @@ class DJState(BaseModel, frozen=True):
     # ── Navigation parameters ────────────────────────────────────────
     temperature: float = 0.5
     hop_multiplier: float = 5.0
-    hop_interval_seconds: float = 1800.0   # 30 min default
+    # Set length: how long the DJ stays in one neighbourhood — the orbit's
+    # dwell at an anchor, and without an orbit the time between long hops.
+    hop_interval_seconds: float = 1200.0   # 20 min default
+    # How gradual an orbit transit is: tracks per unit of 25D distance
+    # (0 = abrupt, one track; see core/orbit_logic.py).
+    transit_steps_per_unit: float = 1.0
     mode: str = "exact"                    # "exact" or "roomear"
     dj_active: bool = True                 # False = Spotify Control (passive monitor)
 

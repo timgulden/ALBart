@@ -37,6 +37,9 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from albart.core.mood import clear_mood, parse_mood_descriptors, update_mood
 from albart.core.orbit_logic import (
+    DWELL_SECONDS_MAX,
+    DWELL_SECONDS_MIN,
+    TRANSIT_STEPS_PER_UNIT_MAX,
     find_track,
     get_progress,
     normalize_search,
@@ -64,6 +67,8 @@ from albart.server.models import (
     ProcessStatus,
     SeekRequest,
     SetDistanceUpdate,
+    SetLengthUpdate,
+    TransitionUpdate,
     TemperatureUpdate,
     StartRequest,
     StatusResponse,
@@ -269,7 +274,8 @@ def get_status() -> StatusResponse:
                 seg_progress = max(0.0, min(1.0,
                     1.0 - dist_remaining / orbit.transit_initial_dist
                 ))
-        prog = get_progress(state.orbit, time.monotonic(), segment_progress=seg_progress)
+        prog = get_progress(state.orbit, time.monotonic(), segment_progress=seg_progress,
+                            dwell_seconds=state.hop_interval_seconds)
         orbit_progress = OrbitProgress(**prog)
 
     return StatusResponse(
@@ -283,6 +289,8 @@ def get_status() -> StatusResponse:
         duration_ms=state.playback.duration_ms,
         temperature=state.temperature,
         set_distance=state.hop_multiplier,
+        set_minutes=state.hop_interval_seconds / 60.0,
+        transition=state.transit_steps_per_unit,
         mode=state.mode,
         dj_active=state.dj_active,
         mood_text=state.mood.mood_text,
@@ -332,7 +340,8 @@ def start_session(req: StartRequest) -> dict:
             mode=req.mode,
             temperature=max(0.0, min(1.0, req.temperature)),
             hop_multiplier=req.set_distance,
-            hop_interval_minutes=req.hop_interval,
+            hop_interval_minutes=_clamp_set_minutes(req.set_minutes),
+            transit_steps_per_unit=_clamp_transition(req.transition),
             projector=_load_projector(),
             norm_target=_get_norm_target(),
         )
@@ -449,6 +458,36 @@ def set_set_distance(req: SetDistanceUpdate) -> dict:
     val = max(1.0, min(20.0, req.set_distance))
     _engine.update_param("hop_multiplier", val)
     return {"set_distance": val}
+
+
+def _clamp_set_minutes(minutes: float) -> float:
+    return max(DWELL_SECONDS_MIN, min(DWELL_SECONDS_MAX, minutes * 60.0)) / 60.0
+
+
+def _clamp_transition(per_unit: float) -> float:
+    return max(0.0, min(TRANSIT_STEPS_PER_UNIT_MAX, per_unit))
+
+
+@app.put("/api/set_length")
+def set_set_length(req: SetLengthUpdate) -> dict:
+    """How long a set lasts: the orbit's dwell at an anchor, and without an
+    orbit the time between long hops.  Applies to the set in progress."""
+    if _engine is None:
+        return {"error": "No active session"}
+    val = _clamp_set_minutes(req.set_minutes)
+    _engine.update_param("hop_interval_seconds", val * 60.0)
+    return {"set_minutes": val}
+
+
+@app.put("/api/transition")
+def set_transition(req: TransitionUpdate) -> dict:
+    """How gradual an orbit transit is, in tracks per unit of distance
+    (0 = abrupt, a single track).  Applies from the next transit."""
+    if _engine is None:
+        return {"error": "No active session"}
+    val = _clamp_transition(req.transition)
+    _engine.update_param("transit_steps_per_unit", val)
+    return {"transition": val}
 
 
 @app.put("/api/mode")

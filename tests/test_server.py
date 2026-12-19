@@ -143,3 +143,22 @@ def test_clear_orbit_keeps_a_track_the_user_queued(rig):
     rig.client.delete("/api/orbit")
     run(rig, 5)
     assert rig.engine.get_snapshot().next_pick == "t12"
+
+
+def test_set_length_and_transition_are_settable_and_reported(rig):
+    body = rig.client.get("/api/status").json()
+    assert body["set_minutes"] == 20 and body["transition"] == 1.0      # the defaults
+    assert rig.client.put("/api/set_length", json={"set_minutes": 45}).json() == {"set_minutes": 45}
+    assert rig.client.put("/api/transition", json={"transition": 2.5}).json() == {"transition": 2.5}
+    run(rig, 5)
+    body = rig.client.get("/api/status").json()
+    assert body["set_minutes"] == 45 and body["transition"] == 2.5
+    state = rig.engine.get_snapshot()
+    assert state.hop_interval_seconds == 45 * 60 and state.transit_steps_per_unit == 2.5
+
+
+def test_set_length_and_transition_are_kept_within_their_ranges(rig):
+    assert rig.client.put("/api/set_length", json={"set_minutes": 0}).json() == {"set_minutes": 1}
+    assert rig.client.put("/api/set_length", json={"set_minutes": 500}).json() == {"set_minutes": 60}
+    assert rig.client.put("/api/transition", json={"transition": -1}).json() == {"transition": 0}
+    assert rig.client.put("/api/transition", json={"transition": 9}).json() == {"transition": 3}

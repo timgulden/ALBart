@@ -25,7 +25,6 @@ from albart.core.commands import (
 )
 from albart.core.neighbor import build_neighbor_query
 from albart.core.orbit_logic import (
-    DWELL_DURATION,
     advance_transit_step,
     record_played,
     should_leave_dwell,
@@ -459,7 +458,8 @@ def _initiate_orbit_pick(
         # Falls through to the DWELL block below
 
     # ── Check dwell → transit transition ─────────────────────────────
-    if orbit.phase == OrbitPhase.DWELL and should_leave_dwell(orbit, now):
+    if orbit.phase == OrbitPhase.DWELL and should_leave_dwell(
+            orbit, now, state.hop_interval_seconds):
         # Compute initial distance for the transit (engine handles this
         # via the ComputeTransitTargetCommand).  For now, start transit
         # with a placeholder distance — engine will compute the real one.
@@ -468,7 +468,8 @@ def _initiate_orbit_pick(
         ].track_id
         # Issue transit target computation — engine will start_transit
         # on orbit state once it has the initial distance.
-        orbit = start_transit(orbit, initial_distance=1.0, start_tid=last_tid)
+        orbit = start_transit(orbit, initial_distance=1.0, start_tid=last_tid,
+                              per_unit=state.transit_steps_per_unit)
         state = state.model_copy(update={
             "orbit": orbit,
             "pending_hop_type": "ORBIT TRANSIT",
@@ -807,7 +808,8 @@ def on_new_set(state: DJState, now: float) -> LogicResult:
     if state.orbit is not None:
         orbit = state.orbit
         if orbit.phase == OrbitPhase.DWELL:
-            orbit = orbit.model_copy(update={"dwell_start_mono": now - DWELL_DURATION})
+            orbit = orbit.model_copy(update={
+                "dwell_start_mono": now - state.hop_interval_seconds})
         else:
             orbit = orbit.model_copy(update={"arrived": True})
         result = _initiate_orbit_pick(state.model_copy(update={"orbit": orbit}), now, [])

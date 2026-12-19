@@ -105,8 +105,8 @@ SQLite, `.npy` and FAISS are gone from the running system. They survive only as 
 ### Orbit Navigation
 
 The orbit is a two-phase state machine cycling through anchor tracks:
-- **Dwell phase** (15 minutes): play music near the current anchor using 25D neighbor hops.
-- **Transit phase**: step through 25D space toward the next anchor.
+- **Dwell phase** (the set length: 20 minutes by default, 1–60 in the UI; `DJState.hop_interval_seconds`, which without an orbit is the time between long hops): play music near the current anchor using 25D neighbor hops.
+- **Transit phase**: step through 25D space toward the next anchor. Its length is distance × the transition setting (`transit_steps_per_unit`, 0 = abrupt to 3 = gradual, default 1), never fewer than 1 track or more than 10; the last step targets the anchor itself.
 
 Anchors are proposed by Claude as "Artist — Title" descriptions and resolved to library tracks by `find_track` (substring scoring — it can mis-resolve short titles and remixes, and silently picks something else when the track is not in the library). The state machine is pure (`core/orbit_logic.py`).
 

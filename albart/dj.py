@@ -33,7 +33,7 @@ def main() -> None:
         help="Seed track name (fuzzy matched) or Spotify track ID",
     )
     parser.add_argument(
-        "--hop-interval", type=float, default=30.0,
+        "--hop-interval", type=float, default=20.0,
         help="Minutes between long hops (default: 30)",
     )
     parser.add_argument(

@@ -100,7 +100,8 @@ class Engine:
         mode: str = "exact",
         temperature: float = 0.5,
         hop_multiplier: float = 5.0,
-        hop_interval_minutes: float = 30.0,
+        hop_interval_minutes: float = 20.0,
+        transit_steps_per_unit: float = 1.0,
         projector=None,  # UmapProjector | None
         norm_target: float = 0.12,
     ) -> None:
@@ -116,6 +117,7 @@ class Engine:
             temperature=temperature,
             hop_multiplier=hop_multiplier,
             hop_interval_seconds=hop_interval_minutes * 60.0,
+            transit_steps_per_unit=transit_steps_per_unit,
             total_tracks=db.get_total_tracks(),
         )
         self._lock = threading.Lock()
@@ -818,9 +820,10 @@ class Engine:
             dist = self._db.compute_initial_transit_distance(
                 origin_tid, cmd.target_anchor_track_id)
             if state.orbit.transit_initial_dist == 1.0 and dist != 1.0:
-                planned = plan_transit(state.orbit, dist)
+                planned = plan_transit(state.orbit, dist, state.transit_steps_per_unit)
                 if planned is not state.orbit:
-                    logger.info("Transit planned: distance %.3f → %d steps", dist, planned.transit_total)
+                    logger.info("Transit planned: distance %.3f at %.2f tracks per unit → %d tracks",
+                                dist, state.transit_steps_per_unit, planned.transit_total)
                     cmd = cmd.model_copy(update={"transit_remaining": planned.transit_remaining + 1})
                     state = state.model_copy(update={"orbit": planned})
         total = state.orbit.transit_total if state.orbit else 10

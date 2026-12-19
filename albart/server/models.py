@@ -14,7 +14,8 @@ class StartRequest(BaseModel):
     temperature: float = 0.5
     set_distance: float = 5.0
     mood: Optional[str] = None
-    hop_interval: float = 30.0
+    set_minutes: float = 20.0      # set length: orbit dwell / time between long hops
+    transition: float = 1.0        # orbit transit: tracks per unit of distance (0 = abrupt)
     mode: str = "exact"
 
 
@@ -24,6 +25,14 @@ class TemperatureUpdate(BaseModel):
 
 class SetDistanceUpdate(BaseModel):
     set_distance: float
+
+
+class SetLengthUpdate(BaseModel):
+    set_minutes: float
+
+
+class TransitionUpdate(BaseModel):
+    transition: float
 
 
 class MoodThresholdUpdate(BaseModel):
@@ -105,6 +114,8 @@ class StatusResponse(BaseModel):
     duration_ms: int = 0
     temperature: float
     set_distance: float
+    set_minutes: float = 20.0
+    transition: float = 1.0
     mode: str = "exact"
     dj_active: bool = True
     mood_text: Optional[str] = None

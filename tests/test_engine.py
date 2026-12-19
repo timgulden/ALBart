@@ -488,6 +488,38 @@ class TestOrbitTransit:
         orbit = rig.engine.get_snapshot().orbit
         assert orbit.transit_total == 1 and orbit.arrived
 
+    def test_transition_setting_scales_the_transit(self, rig):
+        """Same distance, different settings: abrupt is one track, the
+        default about one per unit, gradual as many as the cap allows."""
+        rig.db.compute_initial_transit_distance = lambda a, b: 4.0   # a typical distance
+        for setting, tracks in ((0.0, 1), (1.0, 4), (3.0, 10)):
+            rig.engine.update_param("transit_steps_per_unit", setting)
+            self._orbit(rig)
+            rig.engine.update_param("next_pick", None)
+            run(rig, 10)
+            assert rig.engine.get_snapshot().orbit.transit_total == tracks, setting
+
+    def test_abrupt_transit_goes_straight_to_the_anchor(self, rig):
+        rig.engine.update_param("transit_steps_per_unit", 0.0)
+        self._orbit(rig)                                 # t0 → t27: far
+        run(rig, 10)
+        orbit = rig.engine.get_snapshot().orbit
+        assert orbit.transit_total == 1 and orbit.arrived
+
+    def test_set_length_decides_when_the_dwell_ends(self, rig):
+        from albart.core.state import OrbitAnchorState, OrbitState
+        rig.engine.update_param("hop_interval_seconds", 60.0)
+        rig.engine.update_param("orbit", OrbitState(anchors=(
+            OrbitAnchorState(description="A", track_id="t2"),
+            OrbitAnchorState(description="B", track_id="t27"),
+        ), dwell_start_mono=rig.clock.now))
+        run(rig, 50)
+        assert rig.engine.get_snapshot().orbit.phase.value == "dwell"
+        rig.clock.advance(15)                            # the minute is up
+        rig.engine.update_param("next_pick", None)       # (a pick made while dwelling)
+        run(rig, 5)
+        assert rig.engine.get_snapshot().orbit.phase.value == "transit"
+
     def test_search_that_finds_nothing_does_not_burn_transit_steps(self, rig):
         self._orbit(rig)
         real = rig.db.find_neighbors_25d

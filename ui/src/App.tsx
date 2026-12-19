@@ -42,6 +42,8 @@ interface Status {
   duration_ms: number
   temperature: number
   set_distance: number
+  set_minutes?: number
+  transition?: number
   mode: string
   dj_active: boolean
   mood_text: string | null
@@ -88,6 +90,8 @@ function App() {
   const [mood, setMood] = useState('')
   const [temperature, setTemperature] = useState(0.5)
   const [setDist, setSetDist] = useState(5)
+  const [setMinutes, setSetMinutes] = useState(20)     // set length (orbit dwell)
+  const [transition, setTransition] = useState(1)      // transit tracks per unit of distance
   const [seed, setSeed] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState<TrackInfo[]>([])
@@ -201,6 +205,8 @@ function App() {
             if (data.playing && Date.now() > paramSentAt.current + 5000) {
               setTemperature(data.temperature)
               setSetDist(data.set_distance)
+              if (data.set_minutes != null) setSetMinutes(data.set_minutes)
+              if (data.transition != null) setTransition(data.transition)
             }
             // Mood editor: after a reload, show the mood the server is
             // actually applying; otherwise "applied" means the editor
@@ -253,6 +259,8 @@ function App() {
       seed: effectiveSeed,
       temperature,
       set_distance: setDist,
+      set_minutes: setMinutes,
+      transition,
       mood: mood || undefined,
     }))
     // Re-apply orbit to the fresh engine
@@ -261,7 +269,7 @@ function App() {
         descriptions: orbitDescriptions, allow_same_artist: orbitAllowSameArtist,
       }))
     }
-  }), [api, guarded, seed, temperature, setDist, mood, orbitApplied, orbitDescriptions, orbitAllowSameArtist])
+  }), [api, guarded, seed, temperature, setDist, setMinutes, transition, mood, orbitApplied, orbitDescriptions, orbitAllowSameArtist])
 
   const pauseSession = useCallback(
     () => guarded('pause', () => api('/pause', { method: 'POST' })), [api, guarded])
@@ -284,6 +292,20 @@ function App() {
     paramSentAt.current = Date.now()
     if (!status?.playing) return
     await api('/set_distance', jsonBody('PUT', { set_distance: d }))
+  }, [api, status?.playing])
+
+  const updateSetMinutes = useCallback(async (m: number) => {
+    setSetMinutes(m)
+    paramSentAt.current = Date.now()
+    if (!status?.playing) return
+    await api('/set_length', jsonBody('PUT', { set_minutes: m }))
+  }, [api, status?.playing])
+
+  const updateTransition = useCallback(async (t: number) => {
+    setTransition(t)
+    paramSentAt.current = Date.now()
+    if (!status?.playing) return
+    await api('/transition', jsonBody('PUT', { transition: t }))
   }, [api, status?.playing])
 
   const interpretMood = useCallback(async () => {
@@ -925,6 +947,27 @@ function App() {
               onChange={updateSetDist}
             />
           </Card>
+
+          {/* Sets: how long each lasts, and how the DJ moves between them */}
+          <Card>
+            <Label>Sets</Label>
+            <Slider
+              label="Set Length"
+              value={setMinutes} min={1} max={60} step={1}
+              leftLabel="1 min"
+              rightLabel="60 min"
+              format={v => `${v} min`}
+              onChange={updateSetMinutes}
+            />
+            <Slider
+              label="Transition (orbit)"
+              value={transition} min={0} max={3} step={0.25}
+              leftLabel="abrupt (1 track)"
+              rightLabel="gradual (up to 10)"
+              format={transitionTracks}
+              onChange={updateTransition}
+            />
+          </Card>
         </div>
       </div>
 
@@ -977,11 +1020,21 @@ function Label({ children }: { children: React.ReactNode }) {
   return <div style={{ fontSize: 15, color: '#888', marginBottom: 8 }}>{children}</div>
 }
 
-function Slider({ label, value, min, max, step, leftLabel, rightLabel, onChange }: {
+// What a transition setting means for a typical set change: library
+// tracks are about 4 apart in the navigation space, and a transit takes
+// (distance × setting) tracks, between 1 and 10.
+function transitionTracks(perUnit: number): string {
+  const tracks = Math.max(1, Math.min(10, Math.round(4 * perUnit)))
+  return tracks === 1 ? '~1 track' : `~${tracks} tracks`
+}
+
+function Slider({ label, value, min, max, step, leftLabel, rightLabel, format, onChange }: {
   label: string; value: number; min: number; max: number; step: number
   leftLabel: string; rightLabel: string; onChange: (v: number) => void
+  format?: (v: number) => string
 }) {
-  const displayVal = Number.isInteger(step) ? String(value) : value.toFixed(2)
+  const displayVal = format ? format(value)
+    : Number.isInteger(step) ? String(value) : value.toFixed(2)
 
   return (
     <div style={{ marginBottom: 18 }}>
@@ -1015,6 +1068,7 @@ function Slider({ label, value, min, max, step, leftLabel, rightLabel, onChange 
           position: 'absolute',
           top: 0,
           left: `calc(${((value - min) / (max - min)) * 100}% - 20px)`,
+          whiteSpace: 'nowrap',
           fontSize: 14, fontWeight: 700,
           color: '#fff', background: '#4a6cf7',
           borderRadius: 6, padding: '2px 10px',

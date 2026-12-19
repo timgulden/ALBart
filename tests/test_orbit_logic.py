@@ -119,7 +119,7 @@ class TestPhaseTransitions:
         assert prev_idx in o.completed_segments
 
     def test_start_transit(self, dwell_orbit):
-        o = start_transit(dwell_orbit, initial_distance=3.5)
+        o = start_transit(dwell_orbit, initial_distance=3.5, per_unit=3.0)
         assert o.phase == OrbitPhase.TRANSIT
         assert o.current_index == 1  # next anchor
         assert o.transit_remaining == TRANSIT_STEPS_MAX
@@ -194,3 +194,37 @@ class TestFuzzyMatching:
         ]
         result = find_track("Massive Attack — Teardrop", tracks, set())
         assert result is None
+
+
+class TestSetLengthAndTransition:
+    """The two user settings: how long a set lasts and how gradual the
+    transit between sets is."""
+
+    def test_default_dwell_is_twenty_minutes(self):
+        assert DWELL_DURATION == 20 * 60
+
+    def test_dwell_ends_at_the_chosen_length(self, dwell_orbit):
+        assert not should_leave_dwell(dwell_orbit, 1000.0 + 59, dwell_seconds=60)
+        assert should_leave_dwell(dwell_orbit, 1000.0 + 61, dwell_seconds=60)
+        assert not should_leave_dwell(dwell_orbit, 1000.0 + 61)        # default: 20 min
+
+    @pytest.mark.parametrize("per_unit, near, typical, far", [
+        (0.0, 1, 1, 1),        # abrupt: always a single track
+        (0.75, 1, 3, 6),
+        (1.0, 2, 4, 7),        # the default
+        (1.5, 3, 6, 10),
+        (3.0, 5, 10, 10),      # most gradual: the cap for all but near anchors
+    ])
+    def test_transit_length_follows_distance_and_setting(self, per_unit, near, typical, far):
+        from albart.core.orbit_logic import compute_transit_steps
+        steps = [compute_transit_steps(d, per_unit) for d in (1.7, 4.0, 7.4)]
+        assert steps == [near, typical, far]
+
+    def test_never_fewer_than_one_track_or_more_than_the_cap(self):
+        from albart.core.orbit_logic import compute_transit_steps
+        assert compute_transit_steps(0.0, 3.0) == 1
+        assert compute_transit_steps(100.0, 3.0) == TRANSIT_STEPS_MAX
+
+    def test_progress_reports_the_chosen_dwell_length(self, dwell_orbit):
+        from albart.core.orbit_logic import get_progress
+        assert get_progress(dwell_orbit, 1010.0, dwell_seconds=600)["dwell_duration"] == 600

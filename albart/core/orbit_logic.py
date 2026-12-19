@@ -16,19 +16,31 @@ from albart.core.state import OrbitAnchorState, OrbitPhase, OrbitState
 
 
 # Defaults (previously hard-coded in orbit.py)
-DWELL_DURATION = 15.0 * 60.0    # seconds
+# Defaults for the two settings the user can change (DJState carries the
+# live values).  A 20-minute dwell plus a typical transit makes a set
+# change roughly every half hour.
+DWELL_DURATION = 20.0 * 60.0     # seconds
+DWELL_SECONDS_MIN = 60.0
+DWELL_SECONDS_MAX = 60.0 * 60.0
 TRANSIT_STEPS_MAX = 10
-TRANSIT_STEPS_PER_UNIT = 3       # steps per unit of 25D distance
+# How gradual a transit is: tracks per unit of 25D distance.  0 is abrupt
+# (always a single track, straight to the anchor); 3 is the most gradual
+# (anything but neighbouring anchors takes the full TRANSIT_STEPS_MAX).
+# Library tracks are typically ~4 apart (10th–90th percentile 1.7–7.4), so
+# the default gives about 2 / 4 / 7 tracks for near / typical / far anchors.
+TRANSIT_STEPS_PER_UNIT = 1.0
+TRANSIT_STEPS_PER_UNIT_MAX = 3.0
 ARRIVAL_THRESHOLD = 0.15         # fraction of initial distance
 
 
-def compute_transit_steps(distance: float) -> int:
-    """Determine how many transit steps based on 25D distance.
+def compute_transit_steps(distance: float, per_unit: float = TRANSIT_STEPS_PER_UNIT) -> int:
+    """How many tracks a transit over this 25D distance takes.
 
-    Short distances (same cluster) get 1 step; large genre crossings
-    get up to TRANSIT_STEPS_MAX.
+    Never fewer than one: short distances (same cluster) or an abrupt
+    setting get a single track; large genre crossings on a gradual
+    setting get up to TRANSIT_STEPS_MAX.
     """
-    return max(1, min(TRANSIT_STEPS_MAX, round(distance * TRANSIT_STEPS_PER_UNIT)))
+    return max(1, min(TRANSIT_STEPS_MAX, round(distance * per_unit)))
 
 
 # ---------------------------------------------------------------------------
@@ -40,11 +52,15 @@ def dwell_elapsed(orbit: OrbitState, current_time: float) -> float:
     return current_time - orbit.dwell_start_mono
 
 
-def should_leave_dwell(orbit: OrbitState, current_time: float) -> bool:
+def should_leave_dwell(
+    orbit: OrbitState,
+    current_time: float,
+    dwell_seconds: float = DWELL_DURATION,
+) -> bool:
     """True if dwell time has expired."""
     return (
         orbit.phase == OrbitPhase.DWELL
-        and dwell_elapsed(orbit, current_time) >= DWELL_DURATION
+        and dwell_elapsed(orbit, current_time) >= dwell_seconds
     )
 
 
@@ -83,6 +99,7 @@ def start_transit(
     orbit: OrbitState,
     initial_distance: float,
     start_tid: str | None = None,
+    per_unit: float = TRANSIT_STEPS_PER_UNIT,
 ) -> OrbitState:
     """Enter transit phase toward the next anchor.
 
@@ -93,7 +110,7 @@ def start_transit(
             linear stepping).
     """
     next_index = (orbit.current_index + 1) % len(orbit.anchors)
-    steps = compute_transit_steps(initial_distance)
+    steps = compute_transit_steps(initial_distance, per_unit)
     return orbit.model_copy(update={
         "phase": OrbitPhase.TRANSIT,
         "current_index": next_index,
@@ -105,7 +122,11 @@ def start_transit(
     })
 
 
-def plan_transit(orbit: OrbitState, distance: float) -> OrbitState:
+def plan_transit(
+    orbit: OrbitState,
+    distance: float,
+    per_unit: float = TRANSIT_STEPS_PER_UNIT,
+) -> OrbitState:
     """Size a transit from the real distance to its anchor.
 
     The pick logic starts a transit before the distance is known (it
@@ -118,7 +139,7 @@ def plan_transit(orbit: OrbitState, distance: float) -> OrbitState:
     first_step_only = orbit.transit_remaining == orbit.transit_total - 1
     if not first_step_only:
         return orbit
-    steps = compute_transit_steps(distance)
+    steps = compute_transit_steps(distance, per_unit)
     return orbit.model_copy(update={
         "transit_total": steps,
         "transit_remaining": steps - 1,
@@ -161,6 +182,7 @@ def get_progress(
     orbit: OrbitState,
     current_time: float,
     segment_progress: float = 0.0,
+    dwell_seconds: float = DWELL_DURATION,
 ) -> dict:
     """Return visualization state for the orbit viewer.
 
@@ -182,7 +204,7 @@ def get_progress(
         "segment_progress": progress,
         "completed_segments": sorted(orbit.completed_segments),
         "dwell_elapsed": dwell_elapsed(orbit, current_time) if orbit.phase == OrbitPhase.DWELL else 0,
-        "dwell_duration": DWELL_DURATION,
+        "dwell_duration": dwell_seconds,
         "transit_remaining": orbit.transit_remaining if orbit.phase == OrbitPhase.TRANSIT else 0,
         "transit_total": orbit.transit_total,
     }
